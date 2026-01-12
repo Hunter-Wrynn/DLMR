@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Optional, Literal
+import random
 
 from peft import PeftModel, LoraConfig
 import torch
@@ -198,8 +199,12 @@ class MemGenGenerationMixin(GenerationMixin):
         final_points = prompt_augment_idx[:1]
 
         # Limit the number of inference augmentation points to max_num
-        if len(inference_augment_idx) > max_num: 
-            inference_augment_idx = inference_augment_idx[:max_num]
+        if len(inference_augment_idx) > max_num:
+            if self.config.random_inference_aug:
+                inference_augment_idx = random.sample(inference_augment_idx, max_num)
+                inference_augment_idx.sort()
+            else:
+                inference_augment_idx = inference_augment_idx[:max_num]
 
         final_points.extend(inference_augment_idx)
         

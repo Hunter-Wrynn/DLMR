@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -13,6 +13,15 @@ class QwenVLWeaverSFTCollator:
     processor: ProcessorMixin
     image_root: Path
     max_length: int | None = None
+    blank_image_path: Path | None = field(default=None, init=False)
+
+    def __post_init__(self):
+        default_blank = self.image_root / "WeMath/blank_image.png"
+        if default_blank.exists():
+            self.blank_image_path = default_blank
+            return
+        matches = list(self.image_root.rglob("blank_image.png"))
+        self.blank_image_path = matches[0] if matches else None
 
     def _normalize_messages(self, messages: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Image.Image]]:
         images: List[Image.Image] = []
@@ -29,14 +38,13 @@ class QwenVLWeaverSFTCollator:
             new_content = []
             for part in content:
                 part_type = part.get("type")
-                if part_type == "image_url" or "image_url" in part:
+                if part_type == "image_url" or (part_type is None and part.get("image_url")):
                     url_info = part.get("image_url") or {}
                     rel_path = url_info.get("url")
                     if rel_path:
                         img_path = self.image_root / rel_path
-                        if not img_path.exists():
-                            fallback = self.image_root / "WeMath/blank_image.png"
-                            img_path = fallback if fallback.exists() else img_path
+                        if not img_path.exists() and self.blank_image_path is not None:
+                            img_path = self.blank_image_path
                         image = Image.open(img_path).convert("RGB")
                         images.append(image)
                         new_content.append({"type": "image", "image": str(img_path)})
@@ -44,13 +52,12 @@ class QwenVLWeaverSFTCollator:
                     img_path = Path(part.get("image", ""))
                     if not img_path.is_absolute():
                         img_path = self.image_root / img_path
-                    if not img_path.exists():
-                        fallback = self.image_root / "WeMath/blank_image.png"
-                        img_path = fallback if fallback.exists() else img_path
+                    if not img_path.exists() and self.blank_image_path is not None:
+                        img_path = self.blank_image_path
                     image = Image.open(img_path).convert("RGB")
                     images.append(image)
                     new_content.append({"type": "image", "image": str(img_path)})
-                elif part_type == "text" or "text" in part:
+                elif part_type == "text" or (part_type is None and part.get("text") is not None):
                     text = part.get("text") or ""
                     new_content.append({"type": "text", "text": text})
 
@@ -87,15 +94,19 @@ class QwenVLWeaverSFTCollator:
             messages, images = self._normalize_messages(messages)
             prompt_messages, completion_messages = self._split_prompt_completion(messages)
 
-            prompt_ids = tokenizer.apply_chat_template(
-                prompt_messages, tokenize=True, add_generation_prompt=True
-            )
-            if isinstance(prompt_ids[0], list):
-                prompt_ids = prompt_ids[0]
-
             full_text = self.processor.apply_chat_template(
                 prompt_messages + completion_messages, tokenize=False, add_generation_prompt=False
             )
+            prompt_text = self.processor.apply_chat_template(
+                prompt_messages, tokenize=False, add_generation_prompt=True
+            )
+            prompt_inputs = self.processor(
+                text=[prompt_text],
+                images=[images],
+                return_tensors="pt",
+                padding=True,
+            )
+            prompt_ids = prompt_inputs["input_ids"][0].tolist()
             texts.append(full_text)
             images_batch.append(images)
             prompt_lens.append(len(prompt_ids))

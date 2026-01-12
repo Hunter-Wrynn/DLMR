@@ -628,6 +628,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # max augment numbers
         max_prompt_aug_num = config_dict.get("max_prompt_aug_num", 1)
         max_inference_aug_num = config_dict.get("max_inference_aug_num", 5)
+        random_inference_aug = config_dict.get("random_inference_aug", False)
 
         # Weaver configs
         weaver_config = config_dict.get("weaver", {})
@@ -656,7 +657,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             weaver_lora_config=weaver_lora_config_dict,
             # trigger
             trigger_active=trigger_active,
-            trigger_lora_config=trigger_lora_config_dict
+            trigger_lora_config=trigger_lora_config_dict,
+            random_inference_aug=random_inference_aug
         )
         
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}

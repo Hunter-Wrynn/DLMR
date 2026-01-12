@@ -16,6 +16,7 @@ class MemGenConfig(PretrainedConfig):
         trigger_lora_config: Optional[dict] = None,
         max_prompt_aug_num: int = 1,
         max_inference_aug_num: int = 5,
+        random_inference_aug: bool = False,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -30,3 +31,4 @@ class MemGenConfig(PretrainedConfig):
         self.trigger_lora_config = trigger_lora_config
         self.max_prompt_aug_num = max_prompt_aug_num
         self.max_inference_aug_num = max_inference_aug_num
+        self.random_inference_aug = random_inference_aug

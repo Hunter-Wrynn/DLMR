@@ -3,7 +3,8 @@ model:
   load_model_path: null
 
   max_prompt_aug_num: 1
-  max_inference_aug_num: 5
+  max_inference_aug_num: 3
+  random_inference_aug: True
 
   weaver:
     model_name: Qwen/Qwen2.5-VL-3B-Instruct
@@ -34,7 +35,12 @@ dataset:
   name: openmm
   mode: sft
   sft:
-    data_files: /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet
+    data_files:
+      #- /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/llava_cot.parquet
+      #- /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/m1_sft.parquet
+      #- /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/mmr1_filtered.parquet
+      #- /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/OpenVLThinker-sft-iter3.parquet
+      - /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet
     image_root: /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip
     train_ratio: 0.9
     valid_ratio: 0.05

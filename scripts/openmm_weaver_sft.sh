@@ -14,6 +14,7 @@ DATASET_NAME="openmm"
 
 python -m accelerate.commands.launch \
   --config_file=configs/zero2.yaml \
+  --num_processes 4 \
   main.py \
   --cfg-path configs/latent_memory/openmm.yaml \
   --options \
