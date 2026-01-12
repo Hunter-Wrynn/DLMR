@@ -5,7 +5,9 @@ omegaconf==2.3.0
 peft==0.17.1
 Requests==2.32.5
 safetensors==0.7.0
-torch==2.7.1+cu128
+Pillow==10.4.0
+pyarrow==17.0.0
+torch==2.7.1
 tqdm==4.67.1
 transformers==4.55.4
 trl==0.21.0

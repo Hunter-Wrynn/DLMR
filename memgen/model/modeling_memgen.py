@@ -31,7 +31,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
     def __init__(
         self, 
         config: MemGenConfig, 
-        base_tokenizer,
+        base_processing_class,
         base_model: PreTrainedModel, 
         weaver_model: Optional[PreTrainedModel] = None,
         trigger_model: Optional[PreTrainedModel] = None,
@@ -59,7 +59,13 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             trigger_model, config.trigger_active, 
         )
         self.reasoner = base_model
-        self.tokenizer = base_tokenizer
+        self.processing_class = base_processing_class
+        if hasattr(base_processing_class, "tokenizer"):
+            self.tokenizer = base_processing_class.tokenizer
+            self.is_vlm = True
+        else:
+            self.tokenizer = base_processing_class
+            self.is_vlm = False
         
         # projection layers for mapping embeddings between reasoner and weaver
         # map reasoner input embeddings to weaver input embeddings
@@ -88,13 +94,63 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 f"Tokenizer has no pad token. Using EOS token ({self.tokenizer.eos_token}) as pad token."
             )
 
-        # Normalize the tokenizer's chat template
-        self.tokenizer.chat_template = CONVERSATION_TEMPLATE
+        if not self.is_vlm:
+            # Normalize the tokenizer's chat template
+            self.tokenizer.chat_template = CONVERSATION_TEMPLATE
     
 
     @property
     def device(self):
         return self.reasoner.device
+
+    def _build_inputs_embeds(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        inputs_embeds = self.reasoner.get_input_embeddings()(input_ids)
+        if self.is_vlm and pixel_values is not None:
+            image_embeds = self.reasoner.model.get_image_features(pixel_values, image_grid_thw)
+            image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_mask, _ = self.reasoner.model.get_placeholder_mask(
+                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
+            )
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+        return inputs_embeds
+
+    def _build_position_ids(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        image_grid_thw: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.is_vlm and image_grid_thw is not None:
+            position_ids, _ = self.reasoner.model.get_rope_index(
+                input_ids=input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask
+            )
+            return position_ids
+        return self._generate_position_ids(attention_mask)
+
+    def _extend_position_ids(self, position_ids: torch.Tensor, extend_len: int) -> torch.Tensor:
+        if position_ids.numel() == 0:
+            if position_ids.dim() == 3:
+                batch_size = position_ids.size(1)
+                base = torch.full((batch_size,), -1, device=position_ids.device, dtype=position_ids.dtype)
+                next_pos = base[:, None] + torch.arange(extend_len, device=position_ids.device) + 1
+                return next_pos.unsqueeze(0).expand(3, -1, -1)
+            batch_size = position_ids.size(0)
+            base = torch.full((batch_size,), -1, device=position_ids.device, dtype=position_ids.dtype)
+            return base[:, None] + torch.arange(extend_len, device=position_ids.device) + 1
+
+        if position_ids.dim() == 3:
+            last = position_ids.max(dim=2)[0].max(dim=0)[0]
+            next_pos = last[:, None] + torch.arange(extend_len, device=position_ids.device) + 1
+            return next_pos.unsqueeze(0).expand(3, -1, -1)
+
+        last = position_ids.max(dim=1)[0]
+        return last[:, None] + torch.arange(extend_len, device=position_ids.device) + 1
     
     def _forward(
         self, 
@@ -121,14 +177,28 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             input_ids, labels, delimiters, tokenizer, max_augment_num
         )
         
+        pixel_values = kwargs.get("pixel_values")
+        image_grid_thw = kwargs.get("image_grid_thw")
+
         # origin inputs embeds
-        inputs_embeds = reasoner.get_input_embeddings()(input_ids)
+        inputs_embeds = self._build_inputs_embeds(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw
+        )
+        base_position_ids = self._build_position_ids(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            image_grid_thw=image_grid_thw
+        )
                 
         # Initialize the start index and empty tensors for accumulating processed segments
         current_start_idx = 0
         current_inputs_embeds = torch.empty((B, 0, hidden_size), device=device, dtype=embeds_dtype)
         current_attention_mask = torch.empty((B, 0), device=device, dtype=attention_mask.dtype)
         current_latents_mask = torch.empty((B, 0), device=device, dtype=torch.bool)
+        current_position_ids = base_position_ids[..., :0]
 
         # Iterate over the selected augmentation points
         for aug_point_idx in augmentation_indices:
@@ -140,7 +210,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             # Concatenate the current segment to the accumulated embeddings and masks
             current_inputs_embeds = torch.cat([current_inputs_embeds, segment_inputs_embeds], dim=1)
             current_attention_mask = torch.cat([current_attention_mask, segment_attention_mask], dim=1)
-            current_position_ids = self._generate_position_ids(current_attention_mask)
+            segment_position_ids = base_position_ids[..., current_start_idx:aug_point_idx]
+            current_position_ids = torch.cat([current_position_ids, segment_position_ids], dim=-1)
             current_latents_mask = torch.cat([current_latents_mask, segment_latents_mask], dim=1)
 
             # Map reasoner embeddings to weaver embeddings for augmentation
@@ -165,6 +236,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             # Update accumulated embeddings and masks with the newly augmented segment
             current_inputs_embeds = torch.cat([current_inputs_embeds, latent_inputs_embeds], dim=1)
             current_attention_mask = torch.cat([current_attention_mask, attn_mask], dim=1)
+            latents_position_ids = self._extend_position_ids(current_position_ids, latent_inputs_embeds.size(1))
+            current_position_ids = torch.cat([current_position_ids, latents_position_ids], dim=-1)
             current_start_idx = aug_point_idx
             
             # Update latent mask for the newly added latent embeddings
@@ -178,7 +251,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         
         current_inputs_embeds = torch.cat([current_inputs_embeds, remaining_inputs_embeds], dim=1)
         current_attention_mask = torch.cat([current_attention_mask, remaining_attention_mask], dim=1)
-        current_position_ids = self._generate_position_ids(current_attention_mask)
+        remaining_position_ids = base_position_ids[..., current_start_idx:]
+        current_position_ids = torch.cat([current_position_ids, remaining_position_ids], dim=-1)
         current_latents_mask = torch.cat([current_latents_mask, latent_mask], dim=1)
 
         reasoner_outputs = reasoner(
@@ -326,7 +400,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         
         # Determine whether the input is single-turn (instruction) or multi-turn (conversation)
         forward_func = self._instructional_forward
-        if self._is_conversation(input_ids, tokenizer):
+        if not self.is_vlm and self._is_conversation(input_ids, tokenizer):
             # For conversational data, mask assistant tokens in labels
             labels = self._postprocess_assistant_labels(input_ids, labels, tokenizer)
             forward_func = self._conversational_forward
@@ -569,8 +643,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         trigger_model_name = trigger_config.get("model_name", None)
 
         # 构造 MemGenConfig
-        from transformers import AutoConfig
-        memgen_config = AutoConfig.from_pretrained(model_name)
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForVision2Seq, AutoProcessor, AutoTokenizer
+        base_config = AutoConfig.from_pretrained(model_name)
         memgen_config = MemGenConfig.from_pretrained(
             model_name, 
 
@@ -585,16 +659,39 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             trigger_lora_config=trigger_lora_config_dict
         )
         
-        base_model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2")
-        base_tokenizer = AutoTokenizer.from_pretrained(model_name)
+        is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
+        if is_vlm:
+            base_model = AutoModelForVision2Seq.from_pretrained(
+                model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+            )
+            base_processing_class = AutoProcessor.from_pretrained(model_name)
+        else:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+            )
+            base_processing_class = AutoTokenizer.from_pretrained(model_name)
 
         if weaver_model_name != model_name:
-            weaver_model = AutoModelForCausalLM.from_pretrained(weaver_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2")
+            if is_vlm:
+                weaver_model = AutoModelForVision2Seq.from_pretrained(
+                    weaver_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                )
+            else:
+                weaver_model = AutoModelForCausalLM.from_pretrained(
+                    weaver_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                )
         else:
             weaver_model = base_model
         
         if trigger_model_name != model_name:
-            trigger_model = AutoModelForCausalLM.from_pretrained(trigger_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2")
+            if is_vlm:
+                trigger_model = AutoModelForVision2Seq.from_pretrained(
+                    trigger_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                )
+            else:
+                trigger_model = AutoModelForCausalLM.from_pretrained(
+                    trigger_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                )
         else:
             trigger_model = base_model
         
@@ -603,7 +700,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             model = cls(
                 config=memgen_config, 
                 base_model=base_model, 
-                base_tokenizer=base_tokenizer,
+                base_processing_class=base_processing_class,
                 weaver_model=weaver_model,
                 trigger_model=trigger_model
             )
@@ -612,10 +709,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 load_model_path, 
                 config=memgen_config,
                 base_model=base_model,
-                base_tokenizer=base_tokenizer,
+                base_processing_class=base_processing_class,
                 weaver_model=weaver_model,
                 trigger_model=trigger_model
             )
         
         return model
-

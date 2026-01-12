@@ -7,12 +7,14 @@ from data.base_env import (
 from data.gpqa.builder import GPQABuilder
 from data.gsm8k.builder import GSM8KBuilder
 from data.kodcode.builder import KodCodeBuilder
+from data.openmm.builder import OpenMMBuilder
 from data.triviaqa.builder import TriviaQABuilder
 
 _DATA_BUILDER_MAP = {
     "gpqa": GPQABuilder,
     "gsm8k": GSM8KBuilder,
     "kodcode": KodCodeBuilder,
+    "openmm": OpenMMBuilder,
     "triviaqa": TriviaQABuilder
 }
 

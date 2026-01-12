@@ -1,0 +1,144 @@
+model:
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
+  load_model_path: null
+
+  max_prompt_aug_num: 1
+  max_inference_aug_num: 5
+
+  weaver:
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
+    prompt_latents_len: 8
+    inference_latents_len: 8
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "v_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+  trigger:
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
+    active: False
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "v_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+dataset:
+  name: openmm
+  mode: sft
+  sft:
+    data_files: /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet
+    image_root: /data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip
+    train_ratio: 0.9
+    valid_ratio: 0.05
+    test_ratio: 0.05
+    num_workers: 8
+
+run:
+  seed: 42
+
+  mode: train
+  train_weaver: True
+  train_weaver_method: sft
+  train_trigger: False
+  train_trigger_method: grpo
+
+  weaver:
+    sft:
+      num_train_epochs: 1
+      per_device_train_batch_size: 1
+      per_device_eval_batch_size: 1
+      gradient_accumulation_steps: 1
+      gradient_checkpointing: False
+
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      assistant_only_loss: False
+      max_length: 2048
+      remove_unused_columns: False
+      load_best_model_at_end: False
+      bf16: True
+      report_to:
+        - tensorboard
+
+    grpo:
+      num_train_epochs: 1
+      per_device_train_batch_size: 8
+      per_device_eval_batch_size: 8
+      num_generations: 8
+      num_iterations: 1
+      gradient_accumulation_steps: 1
+      beta: 0.0
+      loss_type: grpo
+
+      max_prompt_length: 1024
+      max_completion_length: 512
+      temperature: 1.0
+
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      remove_unused_columns: False
+      load_best_model_at_end: True
+      bf16: True
+      report_to:
+        - tensorboard
+
+  trigger:
+    grpo:
+      num_train_epochs: 1
+      per_device_train_batch_size: 8
+      per_device_eval_batch_size: 8
+      num_generations: 8
+      num_iterations: 1
+      gradient_accumulation_steps: 1
+      beta: 0.0
+      loss_type: bnpo
+
+      max_prompt_length: 1024
+      max_completion_length: 512
+      temperature: 1.0
+
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      remove_unused_columns: False
+      load_best_model_at_end: True
+      bf16: True
+      report_to:
+        - tensorboard

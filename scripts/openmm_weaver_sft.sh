@@ -1,0 +1,26 @@
+#!/bin/bash
+
+set -euo pipefail
+
+export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
+
+REASONER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
+WEAVER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
+TRIGGER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
+
+DATASET_NAME="openmm"
+
+python -m accelerate.commands.launch \
+  --config_file=configs/zero2.yaml \
+  main.py \
+  --cfg-path configs/latent_memory/openmm.yaml \
+  --options \
+  model.model_name ${REASONER_MODEL} \
+  model.weaver.model_name ${WEAVER_MODEL} \
+  model.trigger.model_name ${TRIGGER_MODEL} \
+  run.mode train \
+  run.train_weaver True \
+  run.train_trigger False \
+  run.train_weaver_method sft

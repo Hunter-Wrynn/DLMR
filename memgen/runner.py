@@ -1,5 +1,6 @@
 import os
 import random
+from pathlib import Path
 
 from accelerate import Accelerator
 from datasets import Dataset
@@ -23,6 +24,7 @@ from interactions.multiturn_interaction import MultiTurnInteractionManager
 from memgen.model.modeling_memgen import MemGenModel
 from memgen.trainer.weaver_grpo_trainer import WeaverGRPOTrainer
 from memgen.trainer.trigger_grpo_trainer import TriggerGRPOTrainer
+from memgen.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLWeaverSFTCollator
 from memgen.utils import (
     StaticEvalRecorder,
     DynamicEvalRecorder,
@@ -47,7 +49,8 @@ class MemGenRunner:
         self._parse_configs(config.get("run"))  
         
         # parse model
-        self.processing_class = model.tokenizer
+        self.processing_class = getattr(model, "processing_class", model.tokenizer)
+        self.tokenizer = self.processing_class.tokenizer if hasattr(self.processing_class, "tokenizer") else self.processing_class
         self.model = model
 
         # initialize envs and generation managers
@@ -74,7 +77,7 @@ class MemGenRunner:
             raise ValueError("Unsupported environment type.")
         
         self.generation_manager: InteractionManager = self.inter_cls(
-            self.processing_class, self.model, self.interaction_config
+            self.tokenizer, self.model, self.interaction_config
         )
     
     def _parse_train_dataset(self, train_dataset: Dataset) -> tuple[Dataset, Dataset]:
@@ -90,7 +93,7 @@ class MemGenRunner:
         return valid_dataset, valid_dataset.select(rand_indices)
 
     def _filter_dataset(self, dataset: Dataset) -> Dataset:
-        tokenizer = self.processing_class
+        tokenizer = self.processing_class.tokenizer if hasattr(self.processing_class, "tokenizer") else self.processing_class
 
         # Determine max length based on training mode
         max_len = 1024
@@ -123,13 +126,31 @@ class MemGenRunner:
 
         # SFT Trainer
         if self.train_weaver_method == "sft":
-            weaver_trainer = SFTTrainer(
-                model=self.model,
-                args=self.weaver_sft_training_args,
-                train_dataset=self.weaver_train_dataset,
-                eval_dataset=self.weaver_valid_dataset,
-                processing_class=self.processing_class,
-            )
+            if getattr(self.model, "is_vlm", False):
+                image_root = self.config.get("dataset", {}).get("sft", {}).get("image_root")
+                if not image_root:
+                    raise ValueError("dataset.sft.image_root must be set for multimodal training.")
+                collator = QwenVLWeaverSFTCollator(
+                    processor=self.processing_class,
+                    image_root=Path(image_root),
+                    max_length=self.weaver_sft_training_args.max_length
+                )
+                weaver_trainer = MultimodalSFTTrainer(
+                    model=self.model,
+                    args=self.weaver_sft_training_args,
+                    train_dataset=self.weaver_train_dataset,
+                    eval_dataset=self.weaver_valid_dataset,
+                    processing_class=self.processing_class,
+                    data_collator=collator,
+                )
+            else:
+                weaver_trainer = SFTTrainer(
+                    model=self.model,
+                    args=self.weaver_sft_training_args,
+                    train_dataset=self.weaver_train_dataset,
+                    eval_dataset=self.weaver_valid_dataset,
+                    processing_class=self.processing_class,
+                )
         
         # GRPO Trainer
         elif self.train_weaver_method == 'grpo':

@@ -64,13 +64,22 @@ class MemGenWeaver(nn.Module):
         attention_mask = torch.cat([attention_mask, latents_mask], dim=1)
         
         # get position ids
-        last_position_ids = position_ids.max(dim=1)[0]
         latents_relative_positions = torch.arange(latents_num, device=attention_mask.device)
-        latents_position_ids = last_position_ids.unsqueeze(1) + latents_relative_positions + 1
-        position_ids = torch.cat([position_ids.long(), latents_position_ids.long()], dim=1) 
+        if position_ids.dim() == 3:
+            last_position_ids = position_ids.max(dim=2)[0].max(dim=0)[0]
+            latents_position_ids = last_position_ids.unsqueeze(1) + latents_relative_positions + 1
+            latents_position_ids = latents_position_ids.unsqueeze(0).expand(3, -1, -1)
+            position_ids = torch.cat([position_ids.long(), latents_position_ids.long()], dim=2)
+        else:
+            last_position_ids = position_ids.max(dim=1)[0]
+            latents_position_ids = last_position_ids.unsqueeze(1) + latents_relative_positions + 1
+            position_ids = torch.cat([position_ids.long(), latents_position_ids.long()], dim=1) 
 
         # the processor only outputs the hidden states
-        assert inputs_embeds.shape[:2] == attention_mask.shape == position_ids.shape
+        if position_ids.dim() == 3:
+            assert inputs_embeds.shape[:2] == attention_mask.shape == position_ids.shape[1:]
+        else:
+            assert inputs_embeds.shape[:2] == attention_mask.shape == position_ids.shape
 
         outputs = self.model(
             inputs_embeds=inputs_embeds,
