@@ -48,13 +48,13 @@ run:
   mode: evaluate
   train_weaver: False
   train_trigger: False
+  eval_prompt_style: default
 
   interaction:
     batch_size: 1
     max_start_length: 4096
     max_prompt_length: 4096
-    max_response_length: 256
+    max_response_length: 1024
     max_obs_length: 512
     do_sample: False
     temperature: 0.0
-

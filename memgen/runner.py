@@ -284,6 +284,9 @@ class MemGenRunner:
             ) as unwrapped_model:
                 # construct InteractionDataProto object
                 is_vlm = getattr(self.model, "is_vlm", False) and hasattr(self.processing_class, "apply_chat_template")
+                eval_prompt_style = (self.config.get("run") or {}).get("eval_prompt_style", "default")
+                if eval_prompt_style not in {"default", "openmm"}:
+                    raise ValueError(f"Unsupported run.eval_prompt_style={eval_prompt_style!r}")
                 if is_vlm and test_batch and test_batch[0].get("messages") is not None:
                     if hasattr(self.processing_class, "tokenizer"):
                         self.processing_class.tokenizer.padding_side = "left"
@@ -292,6 +295,21 @@ class MemGenRunner:
                     for example in test_batch:
                         raw_messages = example.get("messages") or []
                         messages = []
+                        if eval_prompt_style == "openmm":
+                            messages.append(
+                                {
+                                    "role": "system",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": (
+                                                "You are a helpful assistant. Solve the problem with proper reasoning, "
+                                                "and make sure to put the FINAL ANSWER inside \\boxed{}."
+                                            ),
+                                        }
+                                    ],
+                                }
+                            )
                         for msg in raw_messages:
                             role = msg.get("role")
                             content = msg.get("content") or []
