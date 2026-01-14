@@ -4,6 +4,7 @@ from typing import Union, Optional
 import random
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 from transformers import (
     AutoModelForCausalLM, 
     AutoTokenizer,
@@ -78,11 +79,57 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         self.weaver_to_reasoner = nn.Linear(
             weaver_hidden_size, reasoner_hidden_size
         )
+        embed_dtype = base_model.get_input_embeddings().weight.dtype
+        self.reasoner_to_weaver = self.reasoner_to_weaver.to(dtype=embed_dtype)
+        self.weaver_to_reasoner = self.weaver_to_reasoner.to(dtype=embed_dtype)
         
         self.delimiters: list[str] = [",", ".", "\n"]  # delimiters for detecting augmentation points
+        self.max_missing_image_warnings: int = 20
+        self._missing_image_warning_count: int = 0
 
         # postprocess
         self._postprocess_models()
+
+    def _maybe_warn_missing_images(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values: Optional[torch.Tensor],
+        image_grid_thw: Optional[torch.Tensor],
+        stage: str,
+    ) -> None:
+        if not self.is_vlm:
+            return
+        if self._missing_image_warning_count >= self.max_missing_image_warnings:
+            return
+        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+            return
+
+        tokenizer = getattr(self.processing_class, "tokenizer", self.tokenizer)
+        try:
+            image_pad_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        except Exception:
+            return
+        if image_pad_id is None or image_pad_id < 0:
+            return
+
+        has_placeholder = (input_ids == image_pad_id).any(dim=1)
+        if not bool(has_placeholder.any().item()):
+            return
+
+        missing_pixel = pixel_values is None or (isinstance(pixel_values, torch.Tensor) and pixel_values.numel() == 0)
+        missing_grid = image_grid_thw is None or (isinstance(image_grid_thw, torch.Tensor) and image_grid_thw.numel() == 0)
+        if not (missing_pixel or missing_grid):
+            return
+
+        bad_indices = torch.where(has_placeholder)[0].tolist()
+        self._missing_image_warning_count += 1
+        logging.warning(
+            "VLM image placeholders present but image tensors missing (%s): indices=%s, pixel_values=%s, image_grid_thw=%s",
+            stage,
+            bad_indices,
+            None if pixel_values is None else tuple(pixel_values.shape),
+            None if image_grid_thw is None else tuple(image_grid_thw.shape),
+        )
 
     def _postprocess_models(self):
         # Ensure tokenizer has a pad token
@@ -110,14 +157,22 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        self._maybe_warn_missing_images(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            stage="build_inputs_embeds",
+        )
         inputs_embeds = self.reasoner.get_input_embeddings()(input_ids)
-        if self.is_vlm and pixel_values is not None:
-            image_embeds = self.reasoner.model.get_image_features(pixel_values, image_grid_thw)
-            image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+        if self.is_vlm and pixel_values is not None and pixel_values.numel() > 0:
+            image_features = self.reasoner.model.get_image_features(pixel_values, image_grid_thw)
+            if isinstance(image_features, (list, tuple)):
+                image_features = torch.cat([x for x in image_features if x is not None], dim=0)
+            image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.reasoner.model.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
+                input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_features)
         return inputs_embeds
 
     def _build_position_ids(
@@ -126,7 +181,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         attention_mask: torch.Tensor,
         image_grid_thw: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self.is_vlm and image_grid_thw is not None:
+        if self.is_vlm and image_grid_thw is not None and image_grid_thw.numel() > 0:
             position_ids, _ = self.reasoner.model.get_rope_index(
                 input_ids=input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask
             )
@@ -456,6 +511,12 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         weaver = self.weaver
         max_augment_num = self.config.max_inference_aug_num
         invalid_token_id = -100
+        self._maybe_warn_missing_images(
+            input_ids=input_ids,
+            pixel_values=kwargs.get("pixel_values"),
+            image_grid_thw=kwargs.get("image_grid_thw"),
+            stage="generate",
+        )
 
         # preproecess inputs
         input_ids = input_ids.to(self.device)

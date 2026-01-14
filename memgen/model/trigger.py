@@ -15,7 +15,8 @@ class MemGenTrigger(nn.Module):
         
         self.active = active
         self.model = model
-        self.output_layer = nn.Linear(model.base_model.config.hidden_size, 2)
+        dtype = model.base_model.get_input_embeddings().weight.dtype
+        self.output_layer = nn.Linear(model.base_model.config.hidden_size, 2).to(dtype=dtype)
 
     def forward(
         self, 
@@ -42,6 +43,5 @@ class MemGenTrigger(nn.Module):
             logits[..., 1] = 1.0  
 
         return logits
-
 
 

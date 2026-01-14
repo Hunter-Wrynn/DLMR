@@ -6,6 +6,7 @@ __pycache__/
 *.pth
 *.ckpt
 /data
+/dataset
 /results
 /trainer_output
 checkpoints/

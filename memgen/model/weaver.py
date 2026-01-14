@@ -16,16 +16,29 @@ class MemGenWeaver(nn.Module):
         super().__init__()
 
         self.model = model
+        embed_weight = model.base_model.get_input_embeddings().weight
+        latent_dtype = embed_weight.dtype
+        latent_device = embed_weight.device
 
         # prompt augmentation
         self.prompt_query_latents = nn.Parameter(
-            torch.randn(prompt_latents_len, model.base_model.config.hidden_size), 
+            torch.randn(
+                prompt_latents_len,
+                model.base_model.config.hidden_size,
+                device=latent_device,
+                dtype=latent_dtype,
+            ),
             requires_grad=True
         )
 
         # inference augmentation
         self.inference_query_latents = nn.Parameter(
-            torch.randn(inference_latents_len, model.base_model.config.hidden_size), 
+            torch.randn(
+                inference_latents_len,
+                model.base_model.config.hidden_size,
+                device=latent_device,
+                dtype=latent_dtype,
+            ),
             requires_grad=True
         )
     
