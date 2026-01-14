@@ -28,6 +28,7 @@ from memgen.utils import (
 
 class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin):
     config_class = MemGenConfig
+    supports_gradient_checkpointing = True
 
     def __init__(
         self, 
@@ -144,6 +145,26 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         if not self.is_vlm:
             # Normalize the tokenizer's chat template
             self.tokenizer.chat_template = CONVERSATION_TEMPLATE
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        if hasattr(self.reasoner, "gradient_checkpointing_enable"):
+            self.reasoner.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        if hasattr(self.weaver, "model") and hasattr(self.weaver.model, "gradient_checkpointing_enable"):
+            self.weaver.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        if hasattr(self.trigger, "model") and hasattr(self.trigger.model, "gradient_checkpointing_enable"):
+            self.trigger.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+
+    def gradient_checkpointing_disable(self):
+        if hasattr(self.reasoner, "gradient_checkpointing_disable"):
+            self.reasoner.gradient_checkpointing_disable()
+        if hasattr(self.weaver, "model") and hasattr(self.weaver.model, "gradient_checkpointing_disable"):
+            self.weaver.model.gradient_checkpointing_disable()
+        if hasattr(self.trigger, "model") and hasattr(self.trigger.model, "gradient_checkpointing_disable"):
+            self.trigger.model.gradient_checkpointing_disable()
+
+    @property
+    def is_gradient_checkpointing(self) -> bool:
+        return bool(getattr(self.reasoner, "is_gradient_checkpointing", False))
     
 
     @property
