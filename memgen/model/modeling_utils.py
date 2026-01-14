@@ -293,8 +293,12 @@ class MemGenGenerationMixin(GenerationMixin):
         current_attention_mask = torch.cat([current_attention_mask, attn_mask], dim=1)
         
         # Append position ids
-        next_position_id = current_position_ids[:, -1:] + 1
-        current_position_ids = torch.cat([current_position_ids, next_position_id], dim=1)
+        if current_position_ids.dim() == 3:
+            next_position_id = current_position_ids[..., -1:] + 1
+            current_position_ids = torch.cat([current_position_ids, next_position_id], dim=2)
+        else:
+            next_position_id = current_position_ids[:, -1:] + 1
+            current_position_ids = torch.cat([current_position_ids, next_position_id], dim=1)
 
         return current_inputs_embeds, current_attention_mask, current_position_ids, current_input_ids
     

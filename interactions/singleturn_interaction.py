@@ -105,11 +105,17 @@ class SingleTurnInteractionManager(InteractionManager):
             k: v for k, v in rollings.batch.items()
         }  
 
+        extra_generate_kwargs = {
+            k: v for k, v in rollings_active.items()
+            if k not in {"input_ids", "attention_mask"}
+        }
+
         # model generation
         gen_output = self.actor_rollout_wg.generate(
             rollings_active["input_ids"], 
             rollings_active["attention_mask"], 
-            generation_config=self.generation_config
+            generation_config=self.generation_config,
+            **extra_generate_kwargs,
         )
         responses_ids = gen_output[:, rollings_active["input_ids"].size(1):]
         responses_ids = self.tensor_fn.erase_after_first_eos(responses_ids, self.tokenizer.eos_token_id)

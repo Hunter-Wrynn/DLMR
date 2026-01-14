@@ -1,0 +1,58 @@
+model:
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
+  load_model_path: null
+
+  max_prompt_aug_num: 1
+  max_inference_aug_num: 3
+  random_inference_aug: True
+
+  weaver:
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
+    prompt_latents_len: 8
+    inference_latents_len: 8
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "v_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+  trigger:
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
+    active: False
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "v_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+dataset:
+  name: mathvista
+  mode: sft
+  sft:
+    data_files:
+      - dataset/MathVista/data/testmini-00000-of-00001-725687bf7a18d64b.parquet
+    test_only: True
+    max_samples: null
+
+run:
+  seed: 42
+
+  mode: evaluate
+  train_weaver: False
+  train_trigger: False
+
+  interaction:
+    batch_size: 1
+    max_start_length: 2048
+    max_prompt_length: 4096
+    max_response_length: 256
+    max_obs_length: 512
+    do_sample: False
+    temperature: 0.0
+

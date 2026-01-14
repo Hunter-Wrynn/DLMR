@@ -1,9 +1,11 @@
 import os
 import random
 from pathlib import Path
+from io import BytesIO
 
 from accelerate import Accelerator
 from datasets import Dataset
+from PIL import Image
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -103,6 +105,8 @@ class MemGenRunner:
             max_len = self.weaver_grpo_training_args.max_prompt_length
         elif self.train_trigger and self.train_trigger_method == "grpo":
             max_len = self.trigger_grpo_training_args.max_prompt_length
+        elif self.interaction_config is not None:
+            max_len = self.interaction_config.max_start_length
         else:
             raise ValueError("Wrong training mode.")
 
@@ -279,15 +283,58 @@ class MemGenRunner:
                 model_wrapped, accelerator
             ) as unwrapped_model:
                 # construct InteractionDataProto object
-                prompts = [x["prompt"] for x in test_batch]
-                prompt_inputs = self.processing_class(
-                    text=prompts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=True
-                )
-                prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
+                is_vlm = getattr(self.model, "is_vlm", False) and hasattr(self.processing_class, "apply_chat_template")
+                if is_vlm and test_batch and test_batch[0].get("messages") is not None:
+                    if hasattr(self.processing_class, "tokenizer"):
+                        self.processing_class.tokenizer.padding_side = "left"
+                    prompts_text = []
+                    images_batch = []
+                    for example in test_batch:
+                        raw_messages = example.get("messages") or []
+                        messages = []
+                        for msg in raw_messages:
+                            role = msg.get("role")
+                            content = msg.get("content") or []
+                            if not isinstance(content, list):
+                                content = list(content)
+                            new_content = []
+                            for part in content:
+                                part_type = part.get("type")
+                                if part_type == "image" and part.get("image") is not None:
+                                    new_content.append({"type": "image", "image": part.get("image") or ""})
+                                elif part_type == "image_url" and part.get("image_url") is not None:
+                                    new_content.append({"type": "image", "image": ""})
+                                elif part_type == "text" and part.get("text") is not None:
+                                    new_content.append({"type": "text", "text": part.get("text") or ""})
+                            messages.append({"role": role, "content": new_content})
+
+                        prompts_text.append(
+                            self.processing_class.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                        )
+                        images = []
+                        decoded = example.get("decoded_image")
+                        if isinstance(decoded, dict) and decoded.get("bytes"):
+                            images.append(Image.open(BytesIO(decoded["bytes"])).convert("RGB"))
+                        images_batch.append(images)
+                    prompt_inputs = self.processing_class(
+                        text=prompts_text, images=images_batch, return_tensors="pt", padding=True
+                    )
+                    prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
+                else:
+                    prompts = [x["prompt"] for x in test_batch]
+                    prompt_inputs = self.processing_class(
+                        text=prompts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=True
+                    )
+                    prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
+
                 gen_batch = InteractionDataProto()
                 gen_batch.batch["input_ids"] = prompt_ids.to(accelerator.device)
                 gen_batch.batch["attention_mask"] = prompt_mask.to(accelerator.device)
-                gen_batch.no_tensor_batch["initial_prompts"] = [x["prompt"] for x in test_batch]
+                if is_vlm and "pixel_values" in prompt_inputs:
+                    gen_batch.batch["pixel_values"] = prompt_inputs["pixel_values"].to(accelerator.device)
+                if is_vlm and "image_grid_thw" in prompt_inputs:
+                    gen_batch.batch["image_grid_thw"] = prompt_inputs["image_grid_thw"].to(accelerator.device)
+                gen_batch.no_tensor_batch["initial_prompts"] = [x.get("prompt", "") for x in test_batch]
 
                 # generation manager
                 self.generation_manager.actor_rollout_wg = unwrapped_model
