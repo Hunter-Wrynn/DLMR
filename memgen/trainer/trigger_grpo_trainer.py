@@ -186,9 +186,19 @@ class TriggerGRPOTrainer(GRPOTrainer):
 
         return normalized, images
 
+    @staticmethod
+    def _extract_prompt_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        prompt_messages: list[dict[str, Any]] = []
+        for message in messages or []:
+            if message.get("role") == "assistant":
+                break
+            prompt_messages.append(message)
+        return prompt_messages
+
     def _build_prompt_inputs(self, inputs: list[dict[str, Union[torch.Tensor, Any]]]) -> tuple[list[str], dict[str, torch.Tensor]]:
         prompts_text: list[str] = []
         images_batch: Optional[list[list[Image.Image]]] = None
+        num_images: Optional[list[int]] = None
 
         is_vlm = hasattr(self.processing_class, "tokenizer")
         if is_vlm:
@@ -197,7 +207,8 @@ class TriggerGRPOTrainer(GRPOTrainer):
                 messages = example.get("messages")
                 if messages is None:
                     raise ValueError("Multimodal GRPO expects `messages` in dataset examples.")
-                normalized_messages, images = self._normalize_messages_and_load_images(messages)
+                prompt_messages = self._extract_prompt_messages(messages)
+                normalized_messages, images = self._normalize_messages_and_load_images(prompt_messages)
                 prompt_text = self.processing_class.apply_chat_template(
                     normalized_messages, tokenize=False, add_generation_prompt=True
                 )
@@ -227,6 +238,10 @@ class TriggerGRPOTrainer(GRPOTrainer):
             prompt_inputs = self.processing_class(**processor_kwargs, padding_side="left")
         except TypeError:
             prompt_inputs = self.processing_class(**processor_kwargs)
+
+        if images_batch is not None:
+            num_images = [len(images) for images in images_batch]
+            prompt_inputs["num_images"] = num_images
 
         return prompts_text, prompt_inputs
 
@@ -340,6 +355,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         image_grid_thw = prompt_inputs.get("image_grid_thw")
         if isinstance(image_grid_thw, torch.Tensor) and image_grid_thw.numel() == 0:
             image_grid_thw = None
+        num_images = prompt_inputs.get("num_images")
 
         # NOTE: For Qwen2.5-VL style processors, truncating `input_ids` can cut through the expanded image tokens
         # while leaving `pixel_values/image_grid_thw` intact, which triggers a hard mismatch error at runtime.
@@ -618,7 +634,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
             self._logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._logs["advantages"].extend(all_process_advantages.tolist())
 
-        return {
+        output = {
             "prompt_ids": prompt_ids,
             "prompt_mask": prompt_mask,
             "completion_ids": completion_ids,
@@ -627,9 +643,14 @@ class TriggerGRPOTrainer(GRPOTrainer):
             "advantages": advantages,
             "old_per_token_logps": old_per_token_logps,
             "ref_per_token_logps": ref_per_token_logps,
-            "pixel_values": gen_batch.batch.get("pixel_values"),
-            "image_grid_thw": gen_batch.batch.get("image_grid_thw"),
         }
+        if "pixel_values" in gen_batch.batch:
+            output["pixel_values"] = gen_batch.batch.get("pixel_values")
+        if "image_grid_thw" in gen_batch.batch:
+            output["image_grid_thw"] = gen_batch.batch.get("image_grid_thw")
+        if num_images is not None and "pixel_values" in gen_batch.batch and "image_grid_thw" in gen_batch.batch:
+            output["num_images"] = num_images
+        return output
 
     def _compute_loss(self, model, inputs):
         # Compute the per-token log probabilities for the model

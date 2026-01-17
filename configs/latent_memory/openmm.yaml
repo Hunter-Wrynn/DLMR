@@ -126,7 +126,7 @@ run:
 
   trigger:
     grpo:
-      num_train_epochs: 1
+      num_train_epochs: 2
       per_device_train_batch_size: 8
       per_device_eval_batch_size: 8
       num_generations: 8
@@ -136,7 +136,7 @@ run:
       loss_type: bnpo
 
       max_prompt_length: 1024
-      max_completion_length: 512
+      max_completion_length: 1024
       temperature: 1.0
 
       optim: adamw_torch
