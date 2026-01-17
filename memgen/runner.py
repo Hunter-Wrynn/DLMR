@@ -196,13 +196,25 @@ class MemGenRunner:
     def _create_trigger_trainer(self):
         
         if self.train_trigger_method == "grpo":
+            image_root = None
+            if getattr(self.model, "is_vlm", False):
+                dataset_cfg = self.config.get("dataset", {}) if isinstance(self.config, dict) else {}
+                image_root = (
+                    (dataset_cfg.get("grpo") or {}).get("image_root")
+                    or (dataset_cfg.get("sft") or {}).get("image_root")
+                )
+                if not image_root:
+                    raise ValueError(
+                        "dataset.grpo.image_root (or dataset.sft.image_root) must be set for multimodal trigger training."
+                    )
             trigger_trainer = TriggerGRPOTrainer(
                 model=self.model, 
                 processing_class=self.processing_class, 
                 train_dataset=self.trigger_train_dataset, 
                 eval_dataset=self.trigger_valid_dataset, 
                 reward_funcs=[self.env_cls.compute_reward],
-                args=self.trigger_grpo_training_args
+                args=self.trigger_grpo_training_args,
+                image_root=image_root,
             )
         else:
             raise ValueError("Unsupported trigger training method.")

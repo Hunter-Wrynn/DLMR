@@ -186,6 +186,14 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         )
         inputs_embeds = self.reasoner.get_input_embeddings()(input_ids)
         if self.is_vlm and pixel_values is not None and pixel_values.numel() > 0:
+            spatial_merge_unit = getattr(getattr(self.reasoner.model, "visual", None), "spatial_merge_unit", 4)
+            if pixel_values.dim() == 2 and pixel_values.size(0) < spatial_merge_unit:
+                logging.warning(
+                    "pixel_values too short for visual encoder (shape=%s, spatial_merge_unit=%s); skipping image features.",
+                    tuple(pixel_values.shape),
+                    spatial_merge_unit,
+                )
+                return inputs_embeds
             image_features = self.reasoner.model.get_image_features(pixel_values, image_grid_thw)
             if isinstance(image_features, (list, tuple)):
                 image_features = torch.cat([x for x in image_features if x is not None], dim=0)
@@ -597,7 +605,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                     sentence_augment_count=sentence_augment_count, 
                     do_sample=generation_config.do_sample,
                     temperature=generation_config.temperature,
-                    is_prompt=(i==0)  
+                    is_prompt=(i==0),
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
                 )
             augmentation_pos[:, i] = augment_decision
             augment_indices = torch.where(augment_decision == 1)[0]

@@ -221,7 +221,9 @@ class MemGenGenerationMixin(GenerationMixin):
         sentence_augment_count: torch.LongTensor, 
         do_sample: bool,
         temperature: float,
-        is_prompt: bool = False
+        is_prompt: bool = False,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
     ) -> torch.LongTensor:
             
         tokenizer = self.tokenizer
@@ -233,13 +235,27 @@ class MemGenGenerationMixin(GenerationMixin):
         
         if is_prompt:  
             attention_mask = (input_ids != tokenizer.pad_token_id).long()
-            position_ids = self._generate_position_ids(attention_mask)
+            if hasattr(self, "_build_position_ids"):
+                position_ids = self._build_position_ids(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    image_grid_thw=image_grid_thw,
+                )
+            else:
+                position_ids = self._generate_position_ids(attention_mask)
             aug_vector = torch.zeros((batch_size,), dtype=torch.long, device=input_ids.device)
             trigger_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
 
         else:  
             attention_mask = (input_ids != tokenizer.pad_token_id).long()
-            position_ids = self._generate_position_ids(attention_mask)
+            if hasattr(self, "_build_position_ids"):
+                position_ids = self._build_position_ids(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    image_grid_thw=image_grid_thw,
+                )
+            else:
+                position_ids = self._generate_position_ids(attention_mask)
             aug_vector = torch.full((batch_size,), -100, dtype=torch.long, device=input_ids.device)
             ends_with_delimiters = self._check_ends_with_delimiter(input_ids, tokenizer, delimiters).squeeze(1)
             aug_vector[ends_with_delimiters] = 0
@@ -248,12 +264,35 @@ class MemGenGenerationMixin(GenerationMixin):
             trigger_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
 
         if trigger_indices.numel() > 0:
-            trigger_logits = trigger(
-                input_ids=input_ids[trigger_indices],
-                attention_mask=attention_mask[trigger_indices],
-                position_ids=position_ids[trigger_indices]
-            )
-            last_token_logits = trigger_logits[:, -1]  # [batch, 2]
+            if (
+                pixel_values is not None
+                and isinstance(pixel_values, torch.Tensor)
+                and pixel_values.numel() > 0
+                and pixel_values.dim() == 2
+            ):
+                trigger_logits = trigger(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+                last_token_logits = trigger_logits[trigger_indices, -1]  # [eligible, 2]
+            else:
+                pv = None
+                ig = None
+                if pixel_values is not None and isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0:
+                    pv = pixel_values[trigger_indices]
+                if image_grid_thw is not None and isinstance(image_grid_thw, torch.Tensor) and image_grid_thw.numel() > 0:
+                    ig = image_grid_thw[trigger_indices]
+                trigger_logits = trigger(
+                    input_ids=input_ids[trigger_indices],
+                    attention_mask=attention_mask[trigger_indices],
+                    position_ids=position_ids[:, trigger_indices, :] if position_ids.dim() == 3 else position_ids[trigger_indices],
+                    pixel_values=pv,
+                    image_grid_thw=ig,
+                )
+                last_token_logits = trigger_logits[:, -1]  # [eligible, 2]
 
             next_tokens = self._get_next_token(
                 last_token_logits,

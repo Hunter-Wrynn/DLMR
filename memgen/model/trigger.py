@@ -1,6 +1,8 @@
 from peft import LoraConfig, PeftModel
 import torch
 import torch.nn as nn
+from typing import Optional
+import logging
 
 
 class MemGenTrigger(nn.Module):
@@ -22,17 +24,35 @@ class MemGenTrigger(nn.Module):
         self, 
         input_ids: torch.LongTensor, 
         attention_mask: torch.LongTensor,
-        position_ids: torch.Tensor
+        position_ids: torch.Tensor,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+        **kwargs
     ) -> torch.FloatTensor:
         
         if self.active:
             self.model.set_adapter(self.adapter_name)
-            outputs = self.model(
+            model_kwargs = dict(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
-                position_ids=position_ids,  
+                position_ids=position_ids,
                 output_hidden_states=True,
             )
+            if pixel_values is not None and isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0:
+                spatial_merge_unit = getattr(getattr(self.model.base_model, "model", None), "visual", None)
+                spatial_merge_unit = getattr(spatial_merge_unit, "spatial_merge_unit", 4)
+                if pixel_values.dim() == 2 and pixel_values.size(0) < spatial_merge_unit:
+                    logging.warning(
+                        "Trigger received short pixel_values (shape=%s, spatial_merge_unit=%s); dropping vision inputs.",
+                        tuple(pixel_values.shape),
+                        spatial_merge_unit,
+                    )
+                else:
+                    model_kwargs["pixel_values"] = pixel_values
+            if image_grid_thw is not None:
+                model_kwargs["image_grid_thw"] = image_grid_thw
+            model_kwargs.update(kwargs)
+            outputs = self.model(**model_kwargs)
             hidden_states = outputs.hidden_states[-1]
             logits = self.output_layer(hidden_states)
             self.model.disable_adapter()
@@ -43,5 +63,3 @@ class MemGenTrigger(nn.Module):
             logits[..., 1] = 1.0  
 
         return logits
-
-
