@@ -1,7 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
-
+##
 export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
