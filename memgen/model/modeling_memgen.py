@@ -24,6 +24,7 @@ from memgen.model.weaver import MemGenWeaver
 from memgen.utils import (
     CONVERSATION_TEMPLATE,
     fix_model_parameters,
+    load_state_dict_from_safetensor,
 )
 
 class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin):
@@ -842,5 +843,25 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 weaver_model=weaver_model,
                 trigger_model=trigger_model
             )
+
+        load_latents_path = config_dict.get("load_latents_path", None)
+        if load_latents_path:
+            state = load_state_dict_from_safetensor(load_latents_path)
+            prompt_key = "weaver.prompt_query_latents"
+            infer_key = "weaver.inference_query_latents"
+            if prompt_key in state:
+                tensor = state[prompt_key].to(device=model.weaver.prompt_query_latents.device, dtype=model.weaver.prompt_query_latents.dtype)
+                if tensor.shape != model.weaver.prompt_query_latents.shape:
+                    raise ValueError(
+                        f"Latent shape mismatch for {prompt_key}: expected {tuple(model.weaver.prompt_query_latents.shape)}, got {tuple(tensor.shape)}"
+                    )
+                model.weaver.prompt_query_latents.data.copy_(tensor)
+            if infer_key in state:
+                tensor = state[infer_key].to(device=model.weaver.inference_query_latents.device, dtype=model.weaver.inference_query_latents.dtype)
+                if tensor.shape != model.weaver.inference_query_latents.shape:
+                    raise ValueError(
+                        f"Latent shape mismatch for {infer_key}: expected {tuple(model.weaver.inference_query_latents.shape)}, got {tuple(tensor.shape)}"
+                    )
+                model.weaver.inference_query_latents.data.copy_(tensor)
         
         return model

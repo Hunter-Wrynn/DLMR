@@ -1,0 +1,1 @@
+from memgen.trainer.latent_cold_start import LatentColdStartTrainer

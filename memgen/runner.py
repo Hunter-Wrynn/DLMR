@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from trl import SFTTrainer, SFTConfig, GRPOConfig
 from trl.models import unwrap_model_for_generation
+from transformers import TrainingArguments
 
 from data import (
     BaseBuilder,
@@ -27,6 +28,7 @@ from memgen.model.modeling_memgen import MemGenModel
 from memgen.trainer.weaver_grpo_trainer import WeaverGRPOTrainer
 from memgen.trainer.trigger_grpo_trainer import TriggerGRPOTrainer
 from memgen.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLWeaverSFTCollator
+from memgen.trainer.latent_cold_start import LatentColdStartTrainer
 from memgen.utils import (
     StaticEvalRecorder,
     DynamicEvalRecorder,
@@ -84,13 +86,13 @@ class MemGenRunner:
     
     def _parse_train_dataset(self, train_dataset: Dataset) -> tuple[Dataset, Dataset]:
         
-        trigger_trainset_size = min(len(train_dataset) // 2, len(train_dataset))
+        trigger_trainset_size = 0 if len(train_dataset) == 0 else max(len(train_dataset) // 2, 1)
         rand_indices = random.sample(range(len(train_dataset)), trigger_trainset_size)
         return train_dataset, train_dataset.select(rand_indices)
     
     def _parse_valid_dataset(self, valid_dataset: Dataset) -> tuple[Dataset, Dataset]:
 
-        trigger_validset_size = min(len(valid_dataset) // 2, len(valid_dataset))
+        trigger_validset_size = 0 if len(valid_dataset) == 0 else max(len(valid_dataset) // 2, 1)
         rand_indices = random.sample(range(len(valid_dataset)), trigger_validset_size)
         return valid_dataset, valid_dataset.select(rand_indices)
 
@@ -99,7 +101,9 @@ class MemGenRunner:
 
         # Determine max length based on training mode
         max_len = 1024
-        if self.train_weaver and self.train_weaver_method == "sft":
+        if self.train_stage1:
+            max_len = self.stage1_max_length
+        elif self.train_weaver and self.train_weaver_method == "sft":
             max_len = self.weaver_sft_training_args.max_length
         elif self.train_weaver and self.train_weaver_method == "grpo":
             max_len = self.weaver_grpo_training_args.max_prompt_length
@@ -124,6 +128,52 @@ class MemGenRunner:
         dataset = dataset.filter(filter_func)
 
         return dataset
+
+    # ===== stage 1: latent cold-start =====
+    def _create_stage1_trainer(self):
+        if getattr(self.model, "is_vlm", False):
+            image_root = self.config.get("dataset", {}).get("sft", {}).get("image_root")
+            if not image_root:
+                raise ValueError("dataset.sft.image_root must be set for multimodal stage1 training.")
+            collator = QwenVLWeaverSFTCollator(
+                processor=self.processing_class,
+                image_root=Path(image_root),
+                max_length=self.stage1_max_length,
+            )
+        else:
+            collator = None
+
+        trainer = LatentColdStartTrainer(
+            model=self.model,
+            args=self.stage1_training_args,
+            train_dataset=self.weaver_train_dataset,
+            eval_dataset=self.weaver_valid_dataset,
+            processing_class=self.processing_class,
+            data_collator=collator,
+            loss_cfg=self.stage1_loss_cfg,
+        )
+        return trainer
+
+    def _open_latents_only(self):
+        # Freeze everything first.
+        self.model.fix_component("weaver")
+        self.model.fix_component("trigger")
+        for p in self.model.parameters():
+            p.requires_grad = False
+        # Open only the latent parameters.
+        self.model.weaver.prompt_query_latents.requires_grad = True
+        self.model.weaver.inference_query_latents.requires_grad = True
+
+    def _train_stage1(self):
+        self._open_latents_only()
+        log_trainable_params(self.model)
+
+        stage1_trainer = self._create_stage1_trainer()
+        stage1_trainer.train()
+        stage1_trainer.save_model()
+
+        output_dir = stage1_trainer.args.output_dir
+        remove_trainer_checkpoints(output_dir)
     
     # ===== train weaver =====
     def _create_weaver_trainer(self):
@@ -240,6 +290,10 @@ class MemGenRunner:
     
     # ===== train weaver/trigger =====
     def train(self):
+        # stage 1 (optional)
+        if self.train_stage1:
+            self._train_stage1()
+
         # train weaver
         if self.train_weaver:
             self._train_weaver()
@@ -456,9 +510,29 @@ class MemGenRunner:
         writer.close()
     
     def _parse_configs(self, configs):
-        
+        self.train_stage1 = configs.get("train_stage1", False)
         self.train_weaver = configs.get("train_weaver", True)
         self.train_trigger = configs.get("train_trigger", False)
+
+        # --- parse stage1 training args ---
+        stage1_cfg = configs.get("stage1", {}) or {}
+        stage1_args = dict(stage1_cfg.get("train_args", {}) or {})
+        self.stage1_loss_cfg = stage1_cfg.get("loss", {}) or {}
+        # Allow a convenience max_length key while keeping TrainingArguments strict.
+        stage1_max_length = stage1_cfg.get("max_length", stage1_args.pop("max_length", None))
+        # Be tolerant to boolean overrides (e.g. eval_strategy=False).
+        for key in ("eval_strategy", "save_strategy", "logging_strategy"):
+            if stage1_args.get(key) is False:
+                stage1_args[key] = "no"
+        self.stage1_training_args = TrainingArguments(**stage1_args)
+        self.stage1_training_args.output_dir = os.path.join(self.working_dir, "stage1")
+        # Stage1 loss needs multimodal tensors even if not in model.forward signature.
+        self.stage1_training_args.remove_unused_columns = False
+        # Collator truncation length. If unset, fall back to weaver SFT max_length.
+        self.stage1_max_length = stage1_max_length
+        if self.stage1_max_length is None:
+            # Sensible default (matches openmm.yaml).
+            self.stage1_max_length = 2048
 
         # --- parse weaver training args ---
         self.train_weaver_method = configs.get("train_weaver_method", "sft")
