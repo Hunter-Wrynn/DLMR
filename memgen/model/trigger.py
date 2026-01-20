@@ -12,13 +12,17 @@ class MemGenTrigger(nn.Module):
         self,
         model: PeftModel,
         active: bool,
+        num_actions: int = 2,
     ):
         super().__init__()
         
         self.active = active
         self.model = model
         dtype = model.base_model.get_input_embeddings().weight.dtype
-        self.output_layer = nn.Linear(model.base_model.config.hidden_size, 2).to(dtype=dtype)
+        if num_actions <= 1:
+            raise ValueError(f"num_actions must be >= 2, got {num_actions}")
+        self.num_actions = int(num_actions)
+        self.output_layer = nn.Linear(model.base_model.config.hidden_size, self.num_actions).to(dtype=dtype)
 
     def forward(
         self, 
@@ -59,7 +63,7 @@ class MemGenTrigger(nn.Module):
         
         else:
             batch_size, seq_len = input_ids.shape
-            logits = torch.zeros(batch_size, seq_len, 2, device=input_ids.device)  # logits: [batch_size, seq_len, 2]
-            logits[..., 1] = 1.0  
+            logits = torch.zeros(batch_size, seq_len, self.num_actions, device=input_ids.device)
+            logits[..., 0] = 1.0
 
         return logits

@@ -1,15 +1,22 @@
 model:
   model_name: Qwen/Qwen2.5-VL-3B-Instruct
   load_model_path: null
+  load_latents_path: null
 
   max_prompt_aug_num: 1
   max_inference_aug_num: 5
   random_inference_aug: False
+  inference_latents_source: alternate
+  inference_latents_budgets: [4, 8, 16]
+  inference_latents_visual_prob: 0.5
+  trigger_action_budgets: [4, 8, 16]
+  sft_preserve_epsilon: 0.001
+  sft_preserve_margin: 0.2
 
   weaver:
     model_name: Qwen/Qwen2.5-VL-3B-Instruct
     prompt_latents_len: 8
-    inference_latents_len: 8
+    inference_latents_len: 16
 
     lora_config:
       r: 16

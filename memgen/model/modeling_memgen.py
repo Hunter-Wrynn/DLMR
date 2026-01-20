@@ -5,6 +5,7 @@ import random
 import torch
 import torch.nn as nn
 import torch.distributed as dist
+import torch.nn.functional as F
 from transformers import (
     AutoModelForCausalLM, 
     AutoTokenizer,
@@ -58,8 +59,15 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         self.weaver = MemGenWeaver(
             weaver_model, config.prompt_latents_len, config.inference_latents_len, 
         )
+        action_budgets = list(getattr(config, "trigger_action_budgets", None) or [])
+        if not action_budgets:
+            action_budgets = list(getattr(config, "inference_latents_budgets", None) or [])
+        if not action_budgets:
+            action_budgets = [4, 8, 16]
+        self.trigger_action_budgets = [int(x) for x in action_budgets]
+        self.trigger_num_actions = 2 * len(self.trigger_action_budgets)
         self.trigger = MemGenTrigger(
-            trigger_model, config.trigger_active, 
+            trigger_model, config.trigger_active, num_actions=self.trigger_num_actions
         )
         self.reasoner = base_model
         self.processing_class = base_processing_class
@@ -243,7 +251,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         attention_mask: torch.Tensor,
         labels: torch.Tensor,   
         **kwargs
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # preprocess inputs
         assert input_ids.shape == attention_mask.shape == labels.shape
         
@@ -283,9 +291,12 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         current_inputs_embeds = torch.empty((B, 0, hidden_size), device=device, dtype=embeds_dtype)
         current_attention_mask = torch.empty((B, 0), device=device, dtype=attention_mask.dtype)
         current_latents_mask = torch.empty((B, 0), device=device, dtype=torch.bool)
+        current_visual_latents_mask = torch.empty((B, 0), device=device, dtype=torch.bool)
+        current_reasoning_latents_mask = torch.empty((B, 0), device=device, dtype=torch.bool)
         current_position_ids = base_position_ids[..., :0]
 
         # Iterate over the selected augmentation points
+        inference_inject_count = 0
         for aug_point_idx in augmentation_indices:
             # Slice the current segment of original embeddings and attention mask
             segment_inputs_embeds = inputs_embeds[:, current_start_idx:aug_point_idx]
@@ -298,6 +309,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             segment_position_ids = base_position_ids[..., current_start_idx:aug_point_idx]
             current_position_ids = torch.cat([current_position_ids, segment_position_ids], dim=-1)
             current_latents_mask = torch.cat([current_latents_mask, segment_latents_mask], dim=1)
+            current_visual_latents_mask = torch.cat([current_visual_latents_mask, segment_latents_mask], dim=1)
+            current_reasoning_latents_mask = torch.cat([current_reasoning_latents_mask, segment_latents_mask], dim=1)
 
             # Map reasoner embeddings to weaver embeddings for augmentation
             weaver_inputs_embeds = self.reasoner_to_weaver(current_inputs_embeds)
@@ -307,13 +320,52 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             
             # Depending on type, use weaver to augment prompt or inference
             if is_prompt_end_aug:
+                inject_is_visual = True
                 weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt(
                     weaver_inputs_embeds, current_attention_mask, current_position_ids
                 )
             else:
-                weaver_hidden_states, attn_mask, pos_ids = weaver.augment_inference(
-                    weaver_inputs_embeds, current_attention_mask, current_position_ids
-                ) 
+                # Stage2 SFT: mix prompt/inference latents and subsample budgets {4,8,16}.
+                source = getattr(self.config, "inference_latents_source", "inference")
+                budgets = getattr(self.config, "inference_latents_budgets", []) or []
+                visual_prob = float(getattr(self.config, "inference_latents_visual_prob", 0.5))
+
+                if source not in {"inference", "prompt", "alternate", "random"}:
+                    raise ValueError(f"Unsupported inference_latents_source={source!r}")
+
+                if source == "inference":
+                    use_prompt_latents = False
+                elif source == "prompt":
+                    use_prompt_latents = True
+                elif source == "alternate":
+                    use_prompt_latents = (inference_inject_count % 2 == 0)
+                else:  # random
+                    use_prompt_latents = (random.random() < visual_prob)
+
+                inference_inject_count += 1
+                inject_is_visual = bool(use_prompt_latents)
+
+                k = None
+                if budgets:
+                    k = min(int(random.choice(list(budgets))), weaver.prompt_latents_num if use_prompt_latents else weaver.inference_latents_num)
+                if use_prompt_latents:
+                    if k is None:
+                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt(
+                            weaver_inputs_embeds, current_attention_mask, current_position_ids
+                        )
+                    else:
+                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt_k(
+                            weaver_inputs_embeds, current_attention_mask, current_position_ids, k
+                        )
+                else:
+                    if k is None:
+                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_inference(
+                            weaver_inputs_embeds, current_attention_mask, current_position_ids
+                        )
+                    else:
+                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_inference_k(
+                            weaver_inputs_embeds, current_attention_mask, current_position_ids, k
+                        )
 
             # Map weaver hidden states back to reasoner embeddings
             latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
@@ -328,6 +380,16 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             # Update latent mask for the newly added latent embeddings
             latent_mask = torch.ones((B, latent_inputs_embeds.size(1)), device=device, dtype=torch.bool)
             current_latents_mask = torch.cat([current_latents_mask, latent_mask], dim=1)
+            if inject_is_visual:
+                current_visual_latents_mask = torch.cat([current_visual_latents_mask, latent_mask], dim=1)
+                current_reasoning_latents_mask = torch.cat(
+                    [current_reasoning_latents_mask, torch.zeros_like(latent_mask)], dim=1
+                )
+            else:
+                current_visual_latents_mask = torch.cat(
+                    [current_visual_latents_mask, torch.zeros_like(latent_mask)], dim=1
+                )
+                current_reasoning_latents_mask = torch.cat([current_reasoning_latents_mask, latent_mask], dim=1)
             
         # Process the remaining segment after the last augmentation point
         remaining_inputs_embeds = inputs_embeds[:, current_start_idx:]
@@ -339,13 +401,76 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         remaining_position_ids = base_position_ids[..., current_start_idx:]
         current_position_ids = torch.cat([current_position_ids, remaining_position_ids], dim=-1)
         current_latents_mask = torch.cat([current_latents_mask, latent_mask], dim=1)
+        current_visual_latents_mask = torch.cat([current_visual_latents_mask, latent_mask], dim=1)
+        current_reasoning_latents_mask = torch.cat([current_reasoning_latents_mask, latent_mask], dim=1)
+
+        preserve_eps = float(getattr(self.config, "sft_preserve_epsilon", 0.0))
+        need_hidden = bool(self.training and preserve_eps > 0.0)
 
         reasoner_outputs = reasoner(
             inputs_embeds=current_inputs_embeds,
             attention_mask=current_attention_mask,
-            position_ids=current_position_ids
+            position_ids=current_position_ids,
+            output_hidden_states=need_hidden,
         )
         logits = reasoner_outputs.logits
+
+        preserve_loss = torch.zeros((), device=logits.device, dtype=logits.dtype)
+        if need_hidden:
+            # Teacher (no latents): pooled image/text representations.
+            with torch.no_grad():
+                teacher_outputs = reasoner(
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    position_ids=base_position_ids,
+                    output_hidden_states=True,
+                    use_cache=False,
+                )
+                teacher_hidden = teacher_outputs.hidden_states[-1]
+
+            image_mask = torch.zeros_like(attention_mask, dtype=torch.bool)
+            if getattr(self, "is_vlm", False):
+                try:
+                    image_pad_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+                except Exception:
+                    image_pad_id = None
+                if image_pad_id is not None and isinstance(image_pad_id, int) and image_pad_id >= 0:
+                    image_mask = (input_ids == image_pad_id) & attention_mask.bool()
+            text_mask = attention_mask.bool() & (~image_mask)
+
+            def _masked_mean(h: torch.Tensor, m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                m_f = m.to(dtype=h.dtype).unsqueeze(-1)
+                denom = m_f.sum(dim=1).clamp(min=1.0)
+                pooled = (h * m_f).sum(dim=1) / denom
+                valid = m_f.sum(dim=1).squeeze(-1) > 0
+                return pooled, valid
+
+            t_v, t_v_valid = _masked_mean(teacher_hidden, image_mask)
+            t_r, t_r_valid = _masked_mean(teacher_hidden, text_mask)
+
+            student_hidden = reasoner_outputs.hidden_states[-1]
+            z_v, z_v_valid = _masked_mean(student_hidden, current_visual_latents_mask)
+            z_r, z_r_valid = _masked_mean(student_hidden, current_reasoning_latents_mask)
+
+            margin = float(getattr(self.config, "sft_preserve_margin", 0.2))
+            neg_terms = []
+            if bool(t_r_valid.any().item()) and bool(z_v_valid.any().item()):
+                valid = t_r_valid & z_v_valid
+                sim = F.cosine_similarity(z_v[valid], t_r[valid], dim=-1)
+                neg_terms.append(F.relu(sim - margin).mean())
+            if bool(t_v_valid.any().item()) and bool(z_r_valid.any().item()):
+                valid = t_v_valid & z_r_valid
+                sim = F.cosine_similarity(z_r[valid], t_v[valid], dim=-1)
+                neg_terms.append(F.relu(sim - margin).mean())
+            l_neg = torch.stack(neg_terms).mean() if neg_terms else preserve_loss
+
+            l_sep = preserve_loss
+            if bool(z_v_valid.any().item()) and bool(z_r_valid.any().item()):
+                valid = z_v_valid & z_r_valid
+                sim = F.cosine_similarity(z_v[valid], z_r[valid], dim=-1)
+                l_sep = torch.abs(sim).mean()
+
+            preserve_loss = preserve_eps * (l_neg + l_sep)
         
         # Identify valid positions in logits (positions that should contribute to loss)
         shifted = torch.zeros_like(current_latents_mask)
@@ -355,7 +480,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         valid_logits = logits[valid_mask].view(logits.size(0), -1, logits.size(2))  
         # assert shifted.sum() == current_latents_mask.sum()
         # assert valid_logits.shape[:2] == input_ids.shape
-        return valid_logits
+        return valid_logits, preserve_loss
     
     def _instructional_forward(
         self, 
@@ -382,9 +507,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 - logits: The output logits from the model for each input token.
                 - labels: The same as input labels, used for loss computation.
         """
-        logits = self._forward(input_ids, attention_mask, labels, **kwargs)
+        logits, preserve_loss = self._forward(input_ids, attention_mask, labels, **kwargs)
         # For Instruction SFT, labels remain the same as input
-        return logits, labels
+        return logits, labels, preserve_loss
 
     def _conversational_forward(
         self, 
@@ -448,6 +573,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # Initialize tensors to store logits and labels for the entire sequence
         all_logits = torch.zeros(1, seq_len, vocab_size, device=device)
         all_labels = torch.full((1, seq_len), -100, device=device)
+        preserve_loss_total = torch.zeros((), device=device, dtype=torch.float32)
 
         # Loop over each conversation turn and perform single-turn forward if supervised
         for triplet, should_supervise in zip(triplets, select_turns):
@@ -460,7 +586,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 cur_labels[0, :valid_start] = -100  # Mask tokens before supervision start
 
                 # Single-turn forward for the current conversation segment
-                logits = self._forward(cur_input_ids, cur_attention, cur_labels, **kwargs)
+                logits, preserve_loss = self._forward(cur_input_ids, cur_attention, cur_labels, **kwargs)
+                preserve_loss_total = preserve_loss_total + preserve_loss.to(preserve_loss_total.dtype)
                 
                 # Update overall logits and labels with the results of this segment
                 all_logits[0, start:end, :] = logits[0, start:end, :]
@@ -469,7 +596,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # Return logits and labels:
         # - supervised positions retain computed logits and original labels
         # - unsupervised positions have logits = 0 and labels = -100
-        return all_logits, all_labels
+        return all_logits, all_labels, preserve_loss_total
 
     def forward(
         self, 
@@ -494,14 +621,14 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         iter_num = input_ids.size(0) // batch_size
 
         # Forward pass per batch
-        logits, supervised_labels = [], []
+        logits, supervised_labels, preserve_losses = [], [], []
         for i in range(iter_num):
             batch_input_ids = input_ids[i * batch_size: (i + 1) * batch_size]
             batch_attention_mask = attention_mask[i * batch_size: (i + 1) * batch_size]
             batch_labels = labels[i * batch_size: (i + 1) * batch_size]
 
             # Call the appropriate forward function (instruction or conversation)
-            batch_logits, batch_supervised_labels = forward_func(
+            batch_logits, batch_supervised_labels, batch_preserve_loss = forward_func(
                 input_ids=batch_input_ids,
                 attention_mask=batch_attention_mask,
                 labels=batch_labels,
@@ -509,6 +636,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             )
             logits.append(batch_logits)
             supervised_labels.append(batch_supervised_labels)
+            preserve_losses.append(batch_preserve_loss)
         
         # Concatenate results from all batches
         all_logits = torch.concat(logits, dim=0)
@@ -520,6 +648,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # assert shift_logits.shape[:-1] == shift_labels.shape
         loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
         loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
+        if preserve_losses:
+            preserve = torch.stack([x.to(loss.dtype) for x in preserve_losses]).mean()
+            loss = loss + preserve
 
         # Return model outputs
         outputs = MemGenOutputWithPast(loss=loss, logits=all_logits)
@@ -557,7 +688,15 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             pixel_values = pixel_values.to(self.device)
         if self.is_vlm and image_grid_thw is not None:
             image_grid_thw = image_grid_thw.to(self.device)
+        if generation_config is None:
+            raise ValueError("MemGenModel.generate requires a GenerationConfig (got None).")
+
         max_new_tokens = generation_config.max_new_tokens
+        do_sample = bool(getattr(generation_config, "do_sample", False))
+        temperature = getattr(generation_config, "temperature", None)
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
         pad_token_id = tokenizer.pad_token_id
         eos_token_id = tokenizer.eos_token_id
         prompt_len = input_ids.size(1)
@@ -586,9 +725,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         sentence_augment_count = torch.zeros(B, dtype=torch.int, device=device)
         
         # NOTE - Whether to call the trigger and insert latent memory before generating the token at this position
-        # - augmentation_pos[b][i] == -100: For the b-th sequence, no augmentation was sampled before generating the i-th token
-        # - augmentation_pos[b][i] == 0: For the b-th sequence, augmentation was sampled before generating the i-th token, but the trigger decided NOT to insert latent memory
-        # - augmentation_pos[b][i] == 1: For the b-th sequence, augmentation was sampled before generating the i-th token, and the trigger decided to insert latent memory
+        # - augmentation_pos[b][i] == -100: no router action sampled at this step
+        # - augmentation_pos[b][i] in [0..(2*len(budgets)-1)]: router action id (Visual/Reasoning × budgets)
         augmentation_pos = torch.full((B, max_new_tokens), fill_value=invalid_token_id, device=device) 
 
         for i in range(max_new_tokens):
@@ -598,103 +736,137 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             else:
                 assert current_inputs_embeds.shape[:2] == current_attention_mask.shape == current_position_ids.shape
 
-            if (sentence_augment_count >= max_augment_num).all():
+            # Prompt-end injection is always Visual and does not participate in routing.
+            if i == 0:
+                augmentation_pos[:, i] = invalid_token_id
                 augment_decision = torch.full((B,), fill_value=invalid_token_id, dtype=torch.long, device=device)
-            else:
-                augment_decision = self._should_augment(
-                    current_input_ids, 
-                    sentence_augment_count=sentence_augment_count, 
-                    do_sample=generation_config.do_sample,
-                    temperature=generation_config.temperature,
-                    is_prompt=(i==0),
-                    pixel_values=pixel_values,
-                    image_grid_thw=image_grid_thw,
+                # Apply prompt augmentation for all sequences.
+                weaver_inputs_embeds = self.reasoner_to_weaver(current_inputs_embeds)
+                weaver_hidden_states, attn_mask, _ = weaver.augment_prompt(
+                    weaver_inputs_embeds, current_attention_mask, current_position_ids
                 )
-            augmentation_pos[:, i] = augment_decision
-            augment_indices = torch.where(augment_decision == 1)[0]
+                latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
+                current_inputs_embeds = torch.cat([current_inputs_embeds, latent_inputs_embeds], dim=1)
+                current_attention_mask = torch.cat([current_attention_mask, attn_mask], dim=1)
+                lat_pos = self._extend_position_ids(current_position_ids, latent_inputs_embeds.size(1))
+                if current_position_ids.dim() == 3:
+                    current_position_ids = torch.cat([current_position_ids, lat_pos], dim=2)
+                else:
+                    current_position_ids = torch.cat([current_position_ids, lat_pos], dim=1)
+                current_cache = None
+                augment_indices = torch.empty((0,), dtype=torch.long, device=device)
+            else:
+                if (sentence_augment_count >= max_augment_num).all():
+                    augment_decision = torch.full((B,), fill_value=invalid_token_id, dtype=torch.long, device=device)
+                else:
+                    augment_decision = self._should_augment(
+                        current_input_ids, 
+                        sentence_augment_count=sentence_augment_count, 
+                        do_sample=generation_config.do_sample,
+                        temperature=generation_config.temperature,
+                        is_prompt=False,
+                        pixel_values=pixel_values,
+                        image_grid_thw=image_grid_thw,
+                    )
+                augmentation_pos[:, i] = augment_decision
+                augment_indices = torch.where(augment_decision != invalid_token_id)[0]
 
             # If there are sentences to augment, apply augmentation; others remain with left padding
             if len(augment_indices) > 0:
                 # Increment the augmentation count for sentences that are being augmented
-                if i != 0:  
-                    sentence_augment_count[augment_indices] += 1
+                sentence_augment_count[augment_indices] += 1
 
-                # Select embeddings, attention masks, and position IDs for sentences to be augmented
-                candidate_inputs_embeds = current_inputs_embeds[augment_indices]
-                candidate_attention_mask = current_attention_mask[augment_indices]
-                if current_position_ids.dim() == 3:
-                    candidate_position_ids = current_position_ids[:, augment_indices, :]
-                else:
-                    candidate_position_ids = current_position_ids[augment_indices]
-                
-                # Perform inference augmentation using the weaver
-                weaver_inputs_embeds = self.reasoner_to_weaver(candidate_inputs_embeds)
-                if i == 0:
-                    weaver_hidden_states, attn_mask, _ = weaver.augment_prompt(
-                        weaver_inputs_embeds, candidate_attention_mask, candidate_position_ids
-                    )                    
-                else:
-                    weaver_hidden_states, attn_mask, _ = weaver.augment_inference(
-                        weaver_inputs_embeds, candidate_attention_mask, candidate_position_ids
-                    )
-                latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
-                
-                candidate_inputs_embeds = torch.cat([candidate_inputs_embeds, latent_inputs_embeds], dim=1)
-                candidate_attention_mask = torch.cat([candidate_attention_mask, attn_mask], dim=1)
-                candidate_latent_pos = self._extend_position_ids(candidate_position_ids, latent_inputs_embeds.size(1))
-                if candidate_position_ids.dim() == 3:
-                    candidate_position_ids = torch.cat([candidate_position_ids, candidate_latent_pos], dim=2)
-                else:
-                    candidate_position_ids = torch.cat([candidate_position_ids, candidate_latent_pos], dim=1)
-                
-                # Create a single merged tensor for all sequences
-                new_len = candidate_inputs_embeds.size(1)
-                merged_inputs_embeds = torch.zeros((B, new_len, hidden_size), device=device, dtype=current_inputs_embeds.dtype)
-                merged_attention_mask = torch.zeros((B, new_len), device=device, dtype=current_attention_mask.dtype)
-                if current_position_ids.dim() == 3:
-                    merged_position_ids = torch.zeros((3, B, new_len), device=device, dtype=current_position_ids.dtype)
-                else:
-                    merged_position_ids = torch.zeros((B, new_len), device=device, dtype=current_position_ids.dtype)
-                   
-                # Directly place augmented and non-augmented sequences
-                merged_inputs_embeds[augment_indices] = candidate_inputs_embeds
-                merged_attention_mask[augment_indices] = candidate_attention_mask
-                if current_position_ids.dim() == 3:
-                    merged_position_ids[:, augment_indices, :] = candidate_position_ids
-                else:
-                    merged_position_ids[augment_indices] = candidate_position_ids
-                
-                # Non-augmented sequences now include both -100 and 0
-                non_augment_indices = torch.where(augment_decision != 1)[0]
-                if len(non_augment_indices) > 0:
-                    # dynamic left padding
-                    non_aug_inputs_embeds = current_inputs_embeds[non_augment_indices]
-                    non_aug_attention_mask = current_attention_mask[non_augment_indices]
-                    pad_len = weaver.prompt_latents_num if i == 0 else weaver.inference_latents_num
+                if i != 0:
+                    budgets = list(getattr(self, "trigger_action_budgets", None) or [4, 8, 16])
+
+                    # Build augmented sequences per action id (vectorized by grouping).
+                    augmented = {}
+                    for action_id in torch.unique(augment_decision[augment_indices]).tolist():
+                        action_id = int(action_id)
+                        group_idx = augment_indices[augment_decision[augment_indices] == action_id]
+                        if group_idx.numel() == 0:
+                            continue
+
+                        budget_idx = action_id % len(budgets)
+                        token_num = int(budgets[budget_idx])
+                        is_visual = action_id < len(budgets)
+
+                        cand_embeds = current_inputs_embeds[group_idx]
+                        cand_attention = current_attention_mask[group_idx]
+                        if current_position_ids.dim() == 3:
+                            cand_pos = current_position_ids[:, group_idx, :]
+                        else:
+                            cand_pos = current_position_ids[group_idx]
+
+                        weaver_inputs = self.reasoner_to_weaver(cand_embeds)
+                        if is_visual:
+                            k = min(token_num, weaver.prompt_latents_num)
+                            weaver_hidden, attn_mask, _ = weaver.augment_prompt_k(weaver_inputs, cand_attention, cand_pos, k)
+                        else:
+                            k = min(token_num, weaver.inference_latents_num)
+                            weaver_hidden, attn_mask, _ = weaver.augment_inference_k(weaver_inputs, cand_attention, cand_pos, k)
+
+                        latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+                        cand_embeds = torch.cat([cand_embeds, latent_embeds], dim=1)
+                        cand_attention = torch.cat([cand_attention, attn_mask], dim=1)
+                        cand_lat_pos = self._extend_position_ids(cand_pos, latent_embeds.size(1))
+                        if cand_pos.dim() == 3:
+                            cand_pos = torch.cat([cand_pos, cand_lat_pos], dim=2)
+                        else:
+                            cand_pos = torch.cat([cand_pos, cand_lat_pos], dim=1)
+
+                        augmented[action_id] = (group_idx, cand_embeds, cand_attention, cand_pos)
+
+                    # Determine the merged length after augmentation.
+                    lengths = [current_inputs_embeds.size(1)]
+                    for _, cand_embeds, _, _ in augmented.values():
+                        lengths.append(cand_embeds.size(1))
+                    new_len = max(lengths)
+
+                    merged_inputs_embeds = torch.zeros((B, new_len, hidden_size), device=device, dtype=current_inputs_embeds.dtype)
+                    merged_attention_mask = torch.zeros((B, new_len), device=device, dtype=current_attention_mask.dtype)
                     if current_position_ids.dim() == 3:
-                        non_aug_position_ids = current_position_ids[:, non_augment_indices, :]
-                        non_aug_inputs_embeds, non_aug_attention_mask, _ = self._left_pad(
-                            non_aug_inputs_embeds, non_aug_attention_mask, None, pad_len
-                        )
-                        pad_pos = torch.zeros((3, len(non_augment_indices), pad_len), device=device, dtype=non_aug_position_ids.dtype)
-                        non_aug_position_ids = torch.cat([pad_pos, non_aug_position_ids], dim=2)
+                        merged_position_ids = torch.zeros((3, B, new_len), device=device, dtype=current_position_ids.dtype)
                     else:
-                        non_aug_position_ids = current_position_ids[non_augment_indices]
-                        non_aug_inputs_embeds, non_aug_attention_mask, non_aug_position_ids = self._left_pad(
-                            non_aug_inputs_embeds, non_aug_attention_mask, non_aug_position_ids, pad_len
-                        )
-                    
-                    merged_inputs_embeds[non_augment_indices] = non_aug_inputs_embeds
-                    merged_attention_mask[non_augment_indices] = non_aug_attention_mask
-                    if current_position_ids.dim() == 3:
-                        merged_position_ids[:, non_augment_indices, :] = non_aug_position_ids
-                    else:
-                        merged_position_ids[non_augment_indices] = non_aug_position_ids
-                
-                current_inputs_embeds = merged_inputs_embeds
-                current_attention_mask = merged_attention_mask
-                current_position_ids = merged_position_ids
-                current_cache = None  
+                        merged_position_ids = torch.zeros((B, new_len), device=device, dtype=current_position_ids.dtype)
+
+                    def _place(indices, inp_emb, attn, pos):
+                        pad_len = new_len - inp_emb.size(1)
+                        if pad_len > 0:
+                            if pos.dim() == 3:
+                                inp_emb, attn, _ = self._left_pad(inp_emb, attn, None, pad_len)
+                                pad_pos = torch.zeros((3, indices.numel(), pad_len), device=device, dtype=pos.dtype)
+                                pos = torch.cat([pad_pos, pos], dim=2)
+                            else:
+                                inp_emb, attn, pos = self._left_pad(inp_emb, attn, pos, pad_len)
+                        merged_inputs_embeds[indices] = inp_emb
+                        merged_attention_mask[indices] = attn
+                        if current_position_ids.dim() == 3:
+                            merged_position_ids[:, indices, :] = pos
+                        else:
+                            merged_position_ids[indices] = pos
+
+                    # Place augmented groups
+                    used = torch.zeros((B,), dtype=torch.bool, device=device)
+                    for action_id, (idxs, inp_emb, attn, pos) in augmented.items():
+                        _place(idxs, inp_emb, attn, pos)
+                        used[idxs] = True
+
+                    # Place non-augmented sequences (left-pad to new_len)
+                    non_idx = torch.where(~used)[0]
+                    if non_idx.numel() > 0:
+                        non_emb = current_inputs_embeds[non_idx]
+                        non_attn = current_attention_mask[non_idx]
+                        if current_position_ids.dim() == 3:
+                            non_pos = current_position_ids[:, non_idx, :]
+                        else:
+                            non_pos = current_position_ids[non_idx]
+                        _place(non_idx, non_emb, non_attn, non_pos)
+
+                    current_inputs_embeds = merged_inputs_embeds
+                    current_attention_mask = merged_attention_mask
+                    current_position_ids = merged_position_ids
+                    current_cache = None
 
             if current_cache is not None:
                 assert current_inputs_embeds.size(1) == current_cache.get_seq_length() + 1
@@ -721,8 +893,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 current_attention_mask, 
                 current_position_ids, 
                 current_input_ids, 
-                do_sample=False, 
-                temperature=0.0
+                do_sample=do_sample,
+                temperature=temperature
             )
             current_cache = outputs.past_key_values
 
@@ -757,6 +929,12 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         max_prompt_aug_num = config_dict.get("max_prompt_aug_num", 1)
         max_inference_aug_num = config_dict.get("max_inference_aug_num", 5)
         random_inference_aug = config_dict.get("random_inference_aug", False)
+        inference_latents_source = config_dict.get("inference_latents_source", "inference")
+        inference_latents_budgets = config_dict.get("inference_latents_budgets", [])
+        inference_latents_visual_prob = config_dict.get("inference_latents_visual_prob", 0.5)
+        sft_preserve_epsilon = config_dict.get("sft_preserve_epsilon", 0.0)
+        sft_preserve_margin = config_dict.get("sft_preserve_margin", 0.2)
+        trigger_action_budgets = config_dict.get("trigger_action_budgets", None)
 
         # Weaver configs
         weaver_config = config_dict.get("weaver", {})
@@ -787,6 +965,13 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             trigger_active=trigger_active,
             trigger_lora_config=trigger_lora_config_dict,
             random_inference_aug=random_inference_aug
+            ,
+            inference_latents_source=inference_latents_source,
+            inference_latents_budgets=inference_latents_budgets,
+            inference_latents_visual_prob=inference_latents_visual_prob,
+            sft_preserve_epsilon=sft_preserve_epsilon,
+            sft_preserve_margin=sft_preserve_margin,
+            trigger_action_budgets=trigger_action_budgets,
         )
         
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
@@ -841,7 +1026,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 base_model=base_model,
                 base_processing_class=base_processing_class,
                 weaver_model=weaver_model,
-                trigger_model=trigger_model
+                trigger_model=trigger_model,
+                ignore_mismatched_sizes=True,
             )
 
         load_latents_path = config_dict.get("load_latents_path", None)

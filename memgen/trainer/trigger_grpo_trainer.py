@@ -66,12 +66,19 @@ class TriggerGRPOTrainer(GRPOTrainer):
             peft_config=peft_config
         )
 
+        # GRPO requires stochastic rollouts to obtain within-prompt reward variance; otherwise
+        # std_grouped_rewards becomes ~0 and advantages collapse to 0 (loss/grad_norm = 0).
+        if hasattr(self, "generation_config") and self.generation_config is not None:
+            self.generation_config.do_sample = True
+
         if not hasattr(self, "max_prompt_length"):
             self.max_prompt_length = getattr(self.args, "max_prompt_length", None)
         if not hasattr(self, "max_completion_length"):
             self.max_completion_length = getattr(self.args, "max_completion_length", None)
         if not hasattr(self, "temperature"):
             self.temperature = getattr(self.args, "temperature", None)
+        if hasattr(self, "generation_config") and self.generation_config is not None and self.temperature is not None:
+            self.generation_config.temperature = self.temperature
         if not hasattr(self, "num_generations"):
             self.num_generations = getattr(self.args, "num_generations", 1)
         if not hasattr(self, "num_iterations"):
@@ -261,6 +268,8 @@ class TriggerGRPOTrainer(GRPOTrainer):
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # `model` may be wrapped by DDP/DeepSpeed; access the underlying module for attributes like `.trigger`.
+        base_model = getattr(model, "module", model)
         prompt_len = attention_mask.size(1) - augmentation_mask.size(1)
         
         assert input_ids.shape == attention_mask.shape
@@ -270,13 +279,13 @@ class TriggerGRPOTrainer(GRPOTrainer):
                 return None
             if not isinstance(image_grid_thw, torch.Tensor) or image_grid_thw.numel() == 0:
                 return None
-            if hasattr(model, "trigger"):
-                trigger_obj = model.trigger
+            if hasattr(base_model, "trigger"):
+                trigger_obj = base_model.trigger
             else:
-                trigger_obj = model
+                trigger_obj = base_model
             peft_model = getattr(trigger_obj, "model", None)
-            base_model = getattr(peft_model, "base_model", None)
-            inner_model = getattr(base_model, "model", None)
+            peft_base_model = getattr(peft_model, "base_model", None)
+            inner_model = getattr(peft_base_model, "model", None)
             get_rope_index = getattr(inner_model, "get_rope_index", None)
             if callable(get_rope_index):
                 position_ids, _ = get_rope_index(
@@ -291,8 +300,8 @@ class TriggerGRPOTrainer(GRPOTrainer):
         if position_ids is None:
             position_ids = generate_position_ids(attention_mask)
 
-        if hasattr(model, "trigger"):
-            augmentation_logits = model.trigger(
+        if hasattr(base_model, "trigger"):
+            augmentation_logits = base_model.trigger(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
@@ -300,23 +309,21 @@ class TriggerGRPOTrainer(GRPOTrainer):
                 image_grid_thw=image_grid_thw,
             )
         else:
-            augmentation_logits = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
+            raise AttributeError(
+                f"TriggerGRPOTrainer expects model to have `.trigger`, got {type(base_model)}"
             )
 
         clipped_logits = augmentation_logits[:, prompt_len - 1 : -1]
         assert clipped_logits.shape[:-1] == augmentation_mask.shape
         
         temp_mask = augmentation_mask.clone()
-        augmentation_valid_mask = (temp_mask == -100).clone()
-        
-        temp_mask[augmentation_valid_mask] = 0 
+        invalid_mask = (temp_mask == -100)
+
+        # selective_log_softmax expects valid indices; replace invalid positions with 0 (will be masked out later).
+        temp_mask[invalid_mask] = 0
         logps = selective_log_softmax(clipped_logits, temp_mask)
-        logps[augmentation_valid_mask] = 0
+        # Keep autograd graph even when everything is invalid (avoid producing a constant tensor with no grad_fn).
+        logps = logps * (~invalid_mask).to(logps.dtype)
 
         return logps
     
@@ -567,6 +574,30 @@ class TriggerGRPOTrainer(GRPOTrainer):
         # Apply weights to each reward function's output and sum
         rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
 
+        # Stage3 pipeline: reward = accuracy_reward + efficiency_reward.
+        # efficiency_reward: prefer smaller token_num, only counted when correct.
+        try:
+            budgets = getattr(self.model, "trigger_action_budgets", None) or [4, 8, 16]
+            budgets = [int(x) for x in budgets]
+            max_budget = float(max(budgets)) if budgets else 16.0
+            aug_valid = augmentation_mask != invalid_augmentation_id
+            if aug_valid.any():
+                action_ids = augmentation_mask.clamp(min=0)
+                budget_idx = (action_ids % len(budgets)).to(torch.long)
+                token_nums = torch.tensor(budgets, device=device, dtype=torch.float32)[budget_idx]
+                mean_token_num = (token_nums * aug_valid.float()).sum(dim=1) / aug_valid.float().sum(dim=1).clamp(min=1.0)
+            else:
+                mean_token_num = torch.zeros((augmentation_mask.size(0),), device=device, dtype=torch.float32)
+            efficiency = 1.0 - (mean_token_num / max_budget)
+            # Assume the first reward func is accuracy-like with exact 1.0 for correct.
+            accuracy = rewards_per_func[:, 0].to(torch.float32)
+            is_correct = accuracy >= 0.999
+            efficiency_reward = efficiency * is_correct.float()
+            rewards = rewards + efficiency_reward.to(rewards.dtype)
+        except Exception:
+            efficiency_reward = None
+            mean_token_num = None
+
         # Compute grouped-wise rewards
         mean_grouped_rewards = rewards.view(-1, self.num_generations).mean(dim=1)
         std_grouped_rewards = rewards.view(-1, self.num_generations).std(dim=1)
@@ -600,7 +631,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
         # Log augmentation lengths, mean, min, max
-        augmentation_lengths = (augmentation_mask == 1).sum(dim=1)  
+        augmentation_lengths = (augmentation_mask != invalid_augmentation_id).sum(dim=1)
         agg_augmentation_lengths = self.accelerator.gather(augmentation_lengths)
         self._metrics[mode]["augmentations/mean_length"].append(agg_augmentation_lengths.float().mean().item())
         self._metrics[mode]["augmentations/min_length"].append(agg_augmentation_lengths.float().min().item())
@@ -626,6 +657,12 @@ class TriggerGRPOTrainer(GRPOTrainer):
         self._metrics[mode]["reward"].append(mean_grouped_rewards.mean().item())
         self._metrics[mode]["reward_std"].append(std_grouped_rewards.mean().item())
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
+        if efficiency_reward is not None:
+            agg_eff = self.accelerator.gather(efficiency_reward)
+            self._metrics[mode]["rewards/efficiency_reward/mean"].append(agg_eff.float().mean().item())
+        if mean_token_num is not None:
+            agg_tok = self.accelerator.gather(mean_token_num)
+            self._metrics[mode]["router/mean_token_num"].append(agg_tok.float().mean().item())
 
         # Log prompt and completion texts
         self._logs["prompt"].extend(gather_object(prompts_text))

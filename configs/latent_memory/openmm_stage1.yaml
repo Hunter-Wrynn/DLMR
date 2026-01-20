@@ -4,13 +4,13 @@ model:
   load_latents_path: null
 
   max_prompt_aug_num: 1
-  max_inference_aug_num: 0
-  random_inference_aug: False
+  max_inference_aug_num: 5
+  random_inference_aug: True
 
   weaver:
     model_name: Qwen/Qwen2.5-VL-3B-Instruct
     prompt_latents_len: 8
-    inference_latents_len: 8
+    inference_latents_len: 16
 
     lora_config:
       r: 16
@@ -56,11 +56,14 @@ run:
   stage1:
     max_length: 2048
     loss:
+      neg_weight: 1.0
       sep_weight: 0.1
-      prompt_weight: 1.0
-      inference_weight: 1.0
+      margin: 0.2
+    augment:
+      budgets: [4, 8, 16]
+      mode: alternate
     train_args:
-      num_train_epochs: 1
+      num_train_epochs: 3
       per_device_train_batch_size: 1
       per_device_eval_batch_size: 1
       gradient_accumulation_steps: 1
@@ -80,4 +83,3 @@ run:
       bf16: True
       report_to:
         - tensorboard
-

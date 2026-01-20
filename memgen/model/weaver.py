@@ -60,12 +60,15 @@ class MemGenWeaver(nn.Module):
         latents: torch.Tensor,
         inputs_embeds: torch.Tensor, 
         attention_mask: torch.Tensor, 
-        position_ids: torch.Tensor
+        position_ids: torch.Tensor,
+        max_latents_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         
         self.model.set_adapter(self.adapter_name)
 
         batch_size = attention_mask.shape[0]
+        if max_latents_len is not None:
+            latents = latents[:max_latents_len]
         latents_num = latents.size(0)
         latents = latents.unsqueeze(0).repeat(batch_size, 1, 1)
         
@@ -120,6 +123,20 @@ class MemGenWeaver(nn.Module):
             position_ids=position_ids
         )
 
+    def augment_prompt_k(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._augment(
+            latents=self.prompt_query_latents,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            max_latents_len=k,
+        )
 
     def augment_inference(
         self, 
@@ -132,4 +149,19 @@ class MemGenWeaver(nn.Module):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids
+        )
+
+    def augment_inference_k(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._augment(
+            latents=self.inference_query_latents,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            max_latents_len=k,
         )

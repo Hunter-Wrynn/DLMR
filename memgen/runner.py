@@ -541,12 +541,18 @@ class MemGenRunner:
         
         # parse weaver sft training args
         weaver_config = configs.get("weaver", dict())
-        weaver_sft_config = weaver_config.get("sft", dict())
+        weaver_sft_config = dict(weaver_config.get("sft", dict()) or {})
+        for key in ("eval_strategy", "save_strategy", "logging_strategy"):
+            if weaver_sft_config.get(key) is False:
+                weaver_sft_config[key] = "no"
         self.weaver_sft_training_args = SFTConfig(**weaver_sft_config)
         self.weaver_sft_training_args.output_dir = os.path.join(self.working_dir, "weaver")
 
         # parse weaver grpo training args
-        weaver_grpo_config = weaver_config.get("grpo", dict())
+        weaver_grpo_config = dict(weaver_config.get("grpo", dict()) or {})
+        for key in ("eval_strategy", "save_strategy", "logging_strategy"):
+            if weaver_grpo_config.get(key) is False:
+                weaver_grpo_config[key] = "no"
         self.weaver_grpo_training_args = GRPOConfig(**weaver_grpo_config)
         self.weaver_grpo_training_args.output_dir = os.path.join(self.working_dir, "weaver")
 
@@ -556,7 +562,10 @@ class MemGenRunner:
         if self.train_trigger_method not in ["grpo"]:
             raise ValueError("Unsupported trigger training method.")
         
-        trigger_grpo_config = trigger_config.get("grpo", dict())
+        trigger_grpo_config = dict(trigger_config.get("grpo", dict()) or {})
+        for key in ("eval_strategy", "save_strategy", "logging_strategy"):
+            if trigger_grpo_config.get(key) is False:
+                trigger_grpo_config[key] = "no"
         self.trigger_grpo_training_args = GRPOConfig(**trigger_grpo_config)
         self.trigger_grpo_training_args.output_dir = os.path.join(self.working_dir, "trigger")
 

@@ -74,6 +74,13 @@ class MemGenLoraSwitchMixin:
             if f"lora_A.{name}" in p[0] or f"lora_B.{name}" in p[0]:
                 p[1].requires_grad = True
 
+        # When using gradient checkpointing, torch checkpoint requires at least one input with requires_grad=True,
+        # otherwise gradients for parameters inside the checkpointed blocks can become None (and the loss can end up
+        # detached). TRL handles this for top-level PeftModel, but MemGen wraps PeftModel inside components.
+        enable_input_grads = getattr(component.model, "enable_input_require_grads", None)
+        if callable(enable_input_grads):
+            enable_input_grads()
+
 
 class MemGenGenerationMixin(GenerationMixin):
 
@@ -234,17 +241,8 @@ class MemGenGenerationMixin(GenerationMixin):
         batch_size = input_ids.size(0)
         
         if is_prompt:  
-            attention_mask = (input_ids != tokenizer.pad_token_id).long()
-            if hasattr(self, "_build_position_ids"):
-                position_ids = self._build_position_ids(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    image_grid_thw=image_grid_thw,
-                )
-            else:
-                position_ids = self._generate_position_ids(attention_mask)
-            aug_vector = torch.zeros((batch_size,), dtype=torch.long, device=input_ids.device)
-            trigger_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
+            # Prompt-end injection is fixed Visual and does not participate in routing.
+            return torch.full((batch_size,), -100, dtype=torch.long, device=input_ids.device)
 
         else:  
             attention_mask = (input_ids != tokenizer.pad_token_id).long()
@@ -416,7 +414,7 @@ class MemGenGenerationMixin(GenerationMixin):
                 if is_augment_point == -100:
                     continue
 
-                if is_augment_point == 1 or is_augment_point == 0:
+                if is_augment_point >= 0:
                     prefix_input_ids = input_ids[b, :i].unsqueeze(0)
                     
                     ends_with_delimiter = self._check_ends_with_delimiter(
@@ -428,12 +426,12 @@ class MemGenGenerationMixin(GenerationMixin):
                         
                         raise ValueError(
                             f"Augmentation position error at batch {b}, index {i}. "
-                            f"augmentation_pos is 1, but the prefix does NOT end with a delimiter.\n"
+                            f"augmentation_pos is {is_augment_point}, but the prefix does NOT end with a delimiter.\n"
                             f"Prefix: '...{decoded_prefix[-50:]}'\n"
                             f"Delimiters: {delimiters}"
                         )
                 else:
                     raise ValueError(
                         f"Invalid value in augmentation_pos at batch {b}, index {i}: {is_augment_point}. "
-                        "Expected 1, 0, or -100."
+                        "Expected >=0 or -100."
                     )
