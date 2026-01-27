@@ -1,0 +1,143 @@
+\section{Method}
+\subsection{Preliminary}
+\label{sec:prelim}
+
+We study memory-augmented multimodal reasoning, where each instance consists of an image $\mathbf{I}$ and a tokenized textual instruction (or dialogue history) $\mathbf{x}=(x_1,\dots,x_L)$.
+The goal is to generate an answer $\mathbf{y}=(y_1,\dots,y_T)$ consistent with both modalities.
+We assume an autoregressive multimodal language model (MLLM) that parameterizes
+\begin{equation}
+P(\mathbf{y}\mid \mathbf{I}, \mathbf{x}) = \prod_{t=1}^{T} P(y_t \mid \mathbf{I}, \mathbf{x}, \mathbf{y}_{<t}).
+\end{equation}
+\noindent \textbf{Backbone.}
+We build on a Transformer-based MLLM backbone $\mathcal{M}_{\theta}$ with hidden size $d$ and keep $\theta$ frozen.
+Following standard MLLMs, $\mathbf{I}$ is encoded into a sequence of visual tokens and concatenated with text tokens to form a unified multimodal input sequence to $\mathcal{M}_{\theta}$.
+
+\noindent \textbf{Dual latent memories.}
+To enhance reasoning without modifying the backbone, we introduce a parameter-efficient memory system on top of $\mathcal{M}_{\theta}$.
+The system maintains two sets of learnable latent memory vectors:
+\begin{equation}
+\mathbf{Z}^{(s)}\in \mathbb{R}^{M_s\times d}, \quad
+s\in\{v,r\}.
+\end{equation}
+Here $v$ denotes the visual memory and $r$ denotes the reasoning memory.
+
+\noindent \textbf{Memory-augmented decoding.}
+We augment autoregressive decoding at a set of \emph{eligible} generation steps, determined by a simple predicate on the current prefix (e.g., the decoded prefix ends with a delimiter token).
+We denote the eligible set by $\mathcal{T}(\mathbf{y}_{<t})\subseteq\{1,\dots,T\}$ to emphasize its dependence on the evolving context.
+At each $t\in\mathcal{T}(\mathbf{y}_{<t})$, a routing policy selects either (i) \emph{no injection} or (ii) a discrete action $a_t=(s_t,k_t)$, where $s_t\in\{v,r\}$ selects the latent bank and $k_t\in\mathcal{K}^{+}$ specifies the injection budget (e.g., $\mathcal{K}^{+}=\{4,8,16\}$).
+Let $\mathbf{c}_t$ denote the current multimodal decoding context, concretely the token embedding sequence formed by the image tokens and the text prefix.
+Conditioned on $(\mathbf{c}_t, \mathbf{Z}^{(s_t)}, k_t)$, a parameter-efficient \emph{memory injector} $g_{\phi}$ produces contextualized memory tokens
+$\mathbf{M}_t = g_{\phi}(\mathbf{c}_t, \mathbf{Z}^{(s_t)}, k_t)\in\mathbb{R}^{k_t\times d}$.
+We then append $\mathbf{M}_t$ to the context before predicting $y_t$, so the backbone can attend to memory tokens without architectural changes.
+
+\noindent \textbf{Prompt-end augmentation.}
+In addition to the adaptive injections above, we optionally apply a fixed prompt-end injection of visual latents to provide stable perceptual cues; the routing policy only controls injections at eligible decoding steps.
+
+
+
+\noindent \textbf{Learning objective.}
+We train only the memory-related components---the latent banks and lightweight injector/policy parameters while keeping the backbone $\mathcal{M}_{\theta}$ frozen.
+Our objective is to improve task performance under a controllable inference-time overhead induced by memory injection.
+
+\subsection{Memory Generation}
+\label{sec:memgen}
+
+\noindent \textbf{Latent banks.}
+We maintain two learnable latent banks $\mathbf{Z}^{(v)}\in\mathbb{R}^{M_v\times d}$ and $\mathbf{Z}^{(r)}\in\mathbb{R}^{M_r\times d}$, which are shared across all inputs and represent compact \emph{visual} and \emph{reasoning} memory, respectively.
+At a given decoding step, we use a budget $k\in\mathcal{K}^{+}$ and select the first $k$ latents from a bank, denoted $\mathbf{Z}^{(s)}_{1:k}$ for $s\in\{v,r\}$.
+
+\noindent \textbf{Memory injector.}
+Given the current multimodal context representation $\mathbf{c}_t$ (the embedding sequence of image tokens and the text prefix), the injector contextualizes the selected latents by appending them to the context and running a Transformer with the same architecture as the frozen backbone.
+Concretely, let $\mathbf{E}_t\in\mathbb{R}^{L_t\times d}$ denote the input embeddings of the current context.
+We form an augmented sequence
+\begin{equation}
+\tilde{\mathbf{E}}_t = [\mathbf{E}_t;\mathbf{Z}^{(s)}_{1:k}] \in \mathbb{R}^{(L_t+k)\times d},
+\end{equation}
+and feed it to the injector network to obtain hidden states $\tilde{\mathbf{H}}_t$.
+We then take the last $k$ hidden states as contextualized memory tokens:
+\begin{equation}
+\mathbf{M}_t=\tilde{\mathbf{H}}_t[L_t+1:L_t+k]\in\mathbb{R}^{k\times d}.
+\end{equation}
+To keep the method parameter-efficient, the injector updates only a small set of parameters (e.g., LoRA adapters) and the latent banks, while the backbone parameters $\theta$ remain frozen.\footnote{If the injector and backbone use different hidden sizes, we insert lightweight linear projections between their embedding spaces; we omit these for clarity.}
+
+\noindent \textbf{Prompt-end memory.}
+In addition to adaptive injections during decoding, we optionally apply a fixed prompt-end injection using visual latents ($s=v$) to provide stable perceptual cues before generation starts.
+
+\subsection{Memory Routing}
+\label{sec:memroute}
+
+\noindent \textbf{Eligible steps.}
+We invoke memory routing only at a subset of decoding steps where injection is likely to be helpful and stable.
+Specifically, we define a small set of delimiter patterns $\mathcal{D}$ (e.g., punctuation or newline), and mark step $t$ as \emph{eligible} if the current decoded prefix ends with any delimiter in $\mathcal{D}$.
+To bound overhead, we additionally enforce a per-sample limit of at most $N_{\max}$ routed injections during decoding.
+
+\noindent \textbf{Action space.}
+Let $\mathcal{K}^{+}$ denote the set of positive budgets (e.g., $\{4,8,16\}$).
+At each eligible step, the router selects an action from the discrete space
+\begin{equation}
+\mathcal{A}=\{v,r\}\times\mathcal{K}^{+},
+\end{equation}
+which jointly specifies the memory type $s_t\in\{v,r\}$ and the number of injected memory tokens $k_t\in\mathcal{K}^{+}$.
+Steps that are not eligible (or exceed the injection limit) use a null action and perform standard decoding without injection.
+
+\noindent \textbf{Routing policy.}
+We parameterize the router as a lightweight policy $\pi_{\psi}(a_t\mid \mathbf{c}_t)$.
+Concretely, we extract a context feature from the frozen backbone (e.g., the last hidden state of the current prefix), and predict logits over $\mathcal{A}$ using a small classification head (optionally with LoRA adapters).
+The sampled action $a_t=(s_t,k_t)$ determines which latent bank to use and the injection budget for that step.
+
+\noindent \textbf{Routed injection during decoding.}
+When routing triggers at step $t$, we generate memory tokens $\mathbf{M}_t=g_{\phi}(\mathbf{c}_t,\mathbf{Z}^{(s_t)},k_t)$ (Sec.~\ref{sec:memgen}), append $\mathbf{M}_t$ to the current context, and then predict the next token with the frozen backbone.
+The prompt-end visual injection (Sec.~\ref{sec:prelim}) is applied independently and is not controlled by the router.
+
+\subsection{Training Recipe}
+\label{sec:training}
+
+We adopt a three-stage training scheme that progressively learns (i) useful latent banks, (ii) an effective injector, and (iii) an adaptive router.
+Across all stages, the backbone parameters $\theta$ are kept frozen.
+
+\noindent \textbf{Stage 1: latent cold-start.}
+We initialize the latent banks $\mathbf{Z}^{(v)}$ and $\mathbf{Z}^{(r)}$ via a self-supervised alignment objective, while keeping the injector and router parameters fixed (or disabled).
+For an input $(\mathbf{I},\mathbf{x})$, we first obtain \emph{teacher} hidden states from the frozen backbone without any injected latents, and compute pooled representations for visual tokens and text tokens, denoted $(\mathbf{t}_v,\mathbf{t}_r)$.
+We then construct a \emph{student} forward pass by injecting latents at the prompt end (always visual) and at delimiter-eligible points during decoding with randomized budgets $k\in\mathcal{K}^{+}$, producing pooled latent representations $(\mathbf{z}_v,\mathbf{z}_r)$ from the injected memory tokens.
+We optimize
+\begin{equation}
+\mathcal{L}_{\text{stage1}}
+= \underbrace{(1-\cos(\mathbf{z}_v,\mathbf{t}_v)) + (1-\cos(\mathbf{z}_r,\mathbf{t}_r))}_{\mathcal{L}_{\text{pos}}}
++ \lambda_{\text{neg}}\,\underbrace{\left[\cos(\mathbf{z}_v,\mathbf{t}_r)-m\right]_+ + \left[\cos(\mathbf{z}_r,\mathbf{t}_v)-m\right]_+}_{\mathcal{L}_{\text{neg}}}
++ \lambda_{\text{sep}}\,\underbrace{\left|\cos(\mathbf{z}_v,\mathbf{z}_r)\right|}_{\mathcal{L}_{\text{sep}}},
+\end{equation}
+where $[\cdot]_+=\max(\cdot,0)$ and $m$ is a margin.
+Intuitively, $\mathcal{L}_{\text{pos}}$ aligns each latent bank to its corresponding teacher signal, while $\mathcal{L}_{\text{neg}}$ and $\mathcal{L}_{\text{sep}}$ discourage cross-branch confusion and collapse.
+
+\noindent \textbf{Stage 2: injector training.}
+We train the injector parameters $\phi$ (e.g., LoRA adapters) together with the latent banks on downstream multimodal reasoning data, while keeping the router disabled.
+We use either supervised fine-tuning (SFT) with the standard next-token cross-entropy objective, or reinforcement learning with Group Relative Policy Optimization (GRPO) when only task-level feedback is available.
+To make both banks useful under different overhead constraints, we expose the model to mixed injections at eligible points during training by sampling the latent type $s\in\{v,r\}$ (e.g., alternating or random) and the budget $k\in\mathcal{K}^{+}$.
+Optionally, we add a weak \emph{preserve} regularizer (a small-weight version of $\mathcal{L}_{\text{neg}}+\mathcal{L}_{\text{sep}}$) to maintain specialization between $\mathbf{Z}^{(v)}$ and $\mathbf{Z}^{(r)}$.
+In the SFT setting, the objective can be written compactly as
+\begin{equation}
+\max_{\phi,\mathbf{Z}^{(v)},\mathbf{Z}^{(r)}}\;
+\mathbb{E}_{(\mathbf{I},\mathbf{x},\mathbf{y})\sim\mathcal{D}}
+\big[\log P_{\theta,\phi,\mathbf{Z}}(\mathbf{y}\mid \mathbf{I},\mathbf{x})\big]
+-\epsilon\,\mathcal{L}_{\text{preserve}}
+\end{equation}
+where $\mathbf{Z}=\{\mathbf{Z}^{(v)},\mathbf{Z}^{(r)}\}$ and $\theta$ is frozen.
+
+\noindent \textbf{Stage 3: router training.}
+Finally, we freeze the injector and latent banks, and train the router policy $\pi_{\psi}$ with GRPO to adaptively select $(s_t,k_t)\in\mathcal{A}$ at eligible decoding steps (Sec.~\ref{sec:memroute}).
+We optimize task reward while accounting for inference overhead by augmenting the reward with an efficiency term that prefers smaller budgets when the answer is correct.
+Let $\tau\sim \pi_{\psi}$ denote a sampled decoding trajectory (including routing actions), let $\mathcal{T}^{\text{inj}}(\tau)$ be the set of steps where the router actually injects memory, and let $\bar{k}(\tau)$ be the average injected budget across these steps.
+The Stage 3 objective can be written as
+\begin{equation}
+\max_{\psi}\;
+\mathbb{E}_{\tau\sim\pi_{\psi}}
+\Big[
+R^{\text{task}}(\tau)+\lambda_{\text{eff}}\cdot \mathbb{I}\{R^{\text{task}}(\tau)=1\}\cdot\big(1-\bar{k}(\tau)/k_{\max}\big)
+\Big]
+-\beta\,
+\mathbb{E}_{t\in \mathcal{T}^{\text{inj}}(\tau)}
+\mathrm{KL}\!\left(\pi_{\psi}(\cdot\mid \mathbf{c}_t)\,\|\,\pi_{\text{ref}}(\cdot\mid \mathbf{c}_t)\right)
+\end{equation}
+where $k_{\max}=\max(\mathcal{K}^{+})$ and $\pi_{\text{ref}}$ is a fixed reference router for stabilization.
+We optimize this expectation using GRPO with group-relative advantages.
+Prompt-end visual injection remains fixed and is excluded from routing decisions.

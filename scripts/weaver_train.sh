@@ -46,7 +46,7 @@ python -m accelerate.commands.launch \
     model.weaver.inference_latents_len ${INFERENCE_LATENTS_LEN} \
     model.trigger.model_name ${TRIGGER_MODEL} \
     model.trigger.active False \
-    datasets.mode ${TRAIN_METHOD} \
+    dataset.mode ${TRAIN_METHOD} \
     run.mode train \
     run.train_weaver True \
     run.train_trigger False \

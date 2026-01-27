@@ -1,0 +1,9 @@
+
+To solve the problem, we need to analyze the geometric properties and relationships in the given triangular prism.
+
+### Part (1): Is \(EF \perp\) plane \(BCC_1B_1\)?
+
+First, let's understand the structure of the prism and the planes involved:
+- The prism has an upper base \(ABC_1\) and a lower base \(A_1B_1C_1\).
+- The side length of the upper base \(ABC_1\) is 4, and the side length of the lower base \(A_1B_1C_1\) is 6.
+- \(

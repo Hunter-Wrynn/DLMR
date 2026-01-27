@@ -1,8 +1,10 @@
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 from PIL import Image
+import logging
 import torch
 from transformers.processing_utils import ProcessorMixin
 from trl import SFTTrainer
@@ -14,6 +16,8 @@ class QwenVLWeaverSFTCollator:
     image_root: Path
     max_length: int | None = None
     blank_image_path: Path | None = field(default=None, init=False)
+    max_blank_image_warnings: int = 20
+    _blank_image_warning_count: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self):
         default_blank = self.image_root / "WeMath/blank_image.png"
@@ -22,6 +26,17 @@ class QwenVLWeaverSFTCollator:
             return
         matches = list(self.image_root.rglob("blank_image.png"))
         self.blank_image_path = matches[0] if matches else None
+
+    def _maybe_warn_blank_image(self, part: Dict[str, Any], resolved_path: Path, reason: str) -> None:
+        if self._blank_image_warning_count >= self.max_blank_image_warnings:
+            return
+        self._blank_image_warning_count += 1
+        logging.warning(
+            "Using blank image fallback (%s): resolved_path=%s, part=%s",
+            reason,
+            str(resolved_path),
+            json.dumps(part, ensure_ascii=False),
+        )
 
     def _normalize_messages(self, messages: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Image.Image]]:
         images: List[Image.Image] = []
@@ -41,18 +56,29 @@ class QwenVLWeaverSFTCollator:
                 if part_type == "image_url" or (part_type is None and part.get("image_url")):
                     url_info = part.get("image_url") or {}
                     rel_path = url_info.get("url")
-                    if rel_path:
+                    if not rel_path:
+                        if self.blank_image_path is None:
+                            raise FileNotFoundError(f"Missing image_url.url and no blank_image.png under {self.image_root}")
+                        img_path = self.blank_image_path
+                        self._maybe_warn_blank_image(part, img_path, reason="missing image_url.url")
+                    else:
                         img_path = self.image_root / rel_path
-                        if not img_path.exists() and self.blank_image_path is not None:
+                        if not img_path.exists():
+                            if self.blank_image_path is None:
+                                raise FileNotFoundError(f"Image not found: {img_path} (and no blank_image.png under {self.image_root})")
+                            self._maybe_warn_blank_image(part, self.blank_image_path, reason=f"missing file: {rel_path}")
                             img_path = self.blank_image_path
-                        image = Image.open(img_path).convert("RGB")
-                        images.append(image)
-                        new_content.append({"type": "image", "image": str(img_path)})
+                    image = Image.open(img_path).convert("RGB")
+                    images.append(image)
+                    new_content.append({"type": "image", "image": str(img_path)})
                 elif part_type == "image":
                     img_path = Path(part.get("image", ""))
                     if not img_path.is_absolute():
                         img_path = self.image_root / img_path
-                    if not img_path.exists() and self.blank_image_path is not None:
+                    if not img_path.exists():
+                        if self.blank_image_path is None:
+                            raise FileNotFoundError(f"Image not found: {img_path} (and no blank_image.png under {self.image_root})")
+                        self._maybe_warn_blank_image(part, self.blank_image_path, reason=f"missing file: {str(img_path)}")
                         img_path = self.blank_image_path
                     image = Image.open(img_path).convert("RGB")
                     images.append(image)
