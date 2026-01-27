@@ -740,19 +740,57 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             if i == 0:
                 augmentation_pos[:, i] = invalid_token_id
                 augment_decision = torch.full((B,), fill_value=invalid_token_id, dtype=torch.long, device=device)
-                # Apply prompt augmentation for all sequences.
-                weaver_inputs_embeds = self.reasoner_to_weaver(current_inputs_embeds)
+
+                # Apply prompt augmentation at the true prompt-end (before the assistant marker).
+                # If we append memory tokens after the assistant marker, the next-token prediction is made from the
+                # last memory token, which can degenerate (e.g. immediate EOS). Inserting before the assistant marker
+                # keeps the last token a real token while still exposing memory tokens to generation.
+                insert_idx = current_input_ids.size(1)  # fallback: append to end
+                try:
+                    tokenizer = getattr(self.processing_class, "tokenizer", self.tokenizer)
+                    assist_ids = tokenizer.encode("<|im_start|>assistant", add_special_tokens=False)
+                    if assist_ids:
+                        seq0 = current_input_ids[0].tolist()
+                        last = -1
+                        for j in range(len(seq0) - len(assist_ids) + 1):
+                            if seq0[j : j + len(assist_ids)] == assist_ids:
+                                last = j
+                        if last != -1:
+                            insert_idx = last
+                except Exception:
+                    pass
+
+                pre_embeds = current_inputs_embeds[:, :insert_idx]
+                post_embeds = current_inputs_embeds[:, insert_idx:]
+                pre_attn = current_attention_mask[:, :insert_idx]
+                post_attn = current_attention_mask[:, insert_idx:]
+                if current_position_ids.dim() == 3:
+                    pre_pos = current_position_ids[:, :, :insert_idx]
+                    post_pos = current_position_ids[:, :, insert_idx:]
+                else:
+                    pre_pos = current_position_ids[:, :insert_idx]
+                    post_pos = current_position_ids[:, insert_idx:]
+
+                weaver_inputs_embeds = self.reasoner_to_weaver(pre_embeds)
                 weaver_hidden_states, attn_mask, _ = weaver.augment_prompt(
-                    weaver_inputs_embeds, current_attention_mask, current_position_ids
+                    weaver_inputs_embeds, pre_attn, pre_pos
                 )
                 latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
-                current_inputs_embeds = torch.cat([current_inputs_embeds, latent_inputs_embeds], dim=1)
-                current_attention_mask = torch.cat([current_attention_mask, attn_mask], dim=1)
-                lat_pos = self._extend_position_ids(current_position_ids, latent_inputs_embeds.size(1))
+                lat_pos = self._extend_position_ids(pre_pos, latent_inputs_embeds.size(1))
+
+                # Shift the post segment position ids to account for inserted memory tokens.
+                if post_pos.numel() > 0:
+                    if post_pos.dim() == 3:
+                        post_pos = post_pos + latent_inputs_embeds.size(1)
+                    else:
+                        post_pos = post_pos + latent_inputs_embeds.size(1)
+
+                current_inputs_embeds = torch.cat([pre_embeds, latent_inputs_embeds, post_embeds], dim=1)
+                current_attention_mask = torch.cat([pre_attn, attn_mask, post_attn], dim=1)
                 if current_position_ids.dim() == 3:
-                    current_position_ids = torch.cat([current_position_ids, lat_pos], dim=2)
+                    current_position_ids = torch.cat([pre_pos, lat_pos, post_pos], dim=2)
                 else:
-                    current_position_ids = torch.cat([current_position_ids, lat_pos], dim=1)
+                    current_position_ids = torch.cat([pre_pos, lat_pos, post_pos], dim=1)
                 current_cache = None
                 augment_indices = torch.empty((0,), dtype=torch.long, device=device)
             else:
@@ -924,6 +962,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
     def from_config(cls, config_dict: dict):
         # base LLM
         model_name = config_dict.get("model_name")
+        attn_impl = config_dict.get("attn_implementation", "flash_attention_2")
+        torch_dtype = torch.bfloat16
 
         # max augment numbers
         max_prompt_aug_num = config_dict.get("max_prompt_aug_num", 1)
@@ -977,23 +1017,23 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
         if is_vlm:
             base_model = AutoModelForVision2Seq.from_pretrained(
-                model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
             )
             base_processing_class = AutoProcessor.from_pretrained(model_name)
         else:
             base_model = AutoModelForCausalLM.from_pretrained(
-                model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
             )
             base_processing_class = AutoTokenizer.from_pretrained(model_name)
 
         if weaver_model_name != model_name:
             if is_vlm:
                 weaver_model = AutoModelForVision2Seq.from_pretrained(
-                    weaver_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                    weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
                 )
             else:
                 weaver_model = AutoModelForCausalLM.from_pretrained(
-                    weaver_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                    weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
                 )
         else:
             weaver_model = base_model
@@ -1001,11 +1041,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         if trigger_model_name != model_name:
             if is_vlm:
                 trigger_model = AutoModelForVision2Seq.from_pretrained(
-                    trigger_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                    trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
                 )
             else:
                 trigger_model = AutoModelForCausalLM.from_pretrained(
-                    trigger_model_name, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+                    trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
                 )
         else:
             trigger_model = base_model

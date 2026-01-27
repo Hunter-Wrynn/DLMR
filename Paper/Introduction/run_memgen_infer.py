@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+from transformers import GenerationConfig
+
+import sys
+
+
+def load_wemath_prompt(
+    parquet_path: str,
+    image_root: str,
+    row_index: int,
+) -> Tuple[str, List[Dict[str, Any]], List["Image.Image"]]:
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    df = pq.read_table(parquet_path, columns=["id", "messages"]).to_pandas()
+    row = df.iloc[int(row_index)]
+    case_id = str(row["id"])
+    raw_msgs = row["messages"]
+
+    img_root = Path(image_root)
+    prompt_msgs: List[Dict[str, Any]] = []
+    images: List[Image.Image] = []
+    for m in raw_msgs:
+        role = m.get("role")
+        if role not in ("system", "user"):
+            continue
+        content = m.get("content")
+        if content is None:
+            content = []
+        content = list(content)
+        new_content = []
+        for part in content:
+            part = dict(part)
+            if part.get("type") == "image_url" and part.get("image_url"):
+                rel = part["image_url"].get("url")
+                if not rel:
+                    continue
+                img_path = img_root / rel
+                images.append(Image.open(img_path).convert("RGB"))
+                new_content.append({"type": "image", "image": str(img_path)})
+            elif part.get("type") == "text":
+                new_content.append({"type": "text", "text": part.get("text") or ""})
+        prompt_msgs.append({"role": role, "content": new_content})
+
+    if not images:
+        raise ValueError(f"No image found for row_index={row_index} (id={case_id})")
+    return case_id, prompt_msgs, images
+
+
+@torch.no_grad()
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--ckpt",
+        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/results/train/openmm/Qwen2.5-VL-3B-Instruct/pn=1_pl=8_in=5_il=16_20260121-044729/trigger",
+        help="Path to a saved MemGen checkpoint directory (e.g., .../trigger).",
+    )
+    parser.add_argument(
+        "--parquet",
+        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet",
+    )
+    parser.add_argument(
+        "--image-root",
+        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip",
+    )
+    parser.add_argument("--row-index", type=int, default=4184)
+    parser.add_argument("--out-dir", default="Paper/Introduction/outputs/memgen_infer")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--do-sample", action="store_true")
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--top-p", type=float, default=0.9)
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Ensure repo root is on sys.path (when invoked as `python Paper/Introduction/run_memgen_infer.py`).
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from memgen.model.modeling_memgen import MemGenModel
+
+    ckpt_dir = Path(args.ckpt)
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Missing config.json under checkpoint dir: {ckpt_dir}")
+    saved_cfg = json.loads(cfg_path.read_text())
+
+    # Build model config (prefer values saved with the checkpoint).
+    model_cfg = {
+        "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "load_model_path": str(ckpt_dir),
+        "load_latents_path": None,
+        "attn_implementation": "eager",
+        "max_prompt_aug_num": int(saved_cfg.get("max_prompt_aug_num", 1)),
+        "max_inference_aug_num": int(saved_cfg.get("max_inference_aug_num", 5)),
+        "random_inference_aug": bool(saved_cfg.get("random_inference_aug", False)),
+        "inference_latents_source": saved_cfg.get("inference_latents_source", "inference"),
+        "inference_latents_budgets": saved_cfg.get("inference_latents_budgets", []),
+        "inference_latents_visual_prob": float(saved_cfg.get("inference_latents_visual_prob", 0.5)),
+        "weaver": {
+            "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
+            "prompt_latents_len": int(saved_cfg.get("prompt_latents_len", 8)),
+            "inference_latents_len": int(saved_cfg.get("inference_latents_len", 16)),
+            "lora_config": saved_cfg.get("weaver_lora_config") or {},
+        },
+        "trigger": {
+            "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
+            "active": bool(saved_cfg.get("trigger_active", True)),
+            "lora_config": saved_cfg.get("trigger_lora_config") or {},
+        },
+        "sft_preserve_epsilon": float(saved_cfg.get("sft_preserve_epsilon", 0.0)),
+        "sft_preserve_margin": float(saved_cfg.get("sft_preserve_margin", 0.2)),
+    }
+
+    model = MemGenModel.from_config(model_cfg)
+    model.to(model.device)
+    model.eval()
+
+    processor = model.processing_class
+    tokenizer = processor.tokenizer
+
+    case_id, prompt_msgs, images = load_wemath_prompt(args.parquet, args.image_root, args.row_index)
+    prompt_text = processor.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
+
+    inputs = processor(text=[prompt_text], images=[images], return_tensors="pt", padding=True)
+    inputs = {k: v.to(model.device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+
+    gen_cfg = GenerationConfig(
+        max_new_tokens=int(args.max_new_tokens),
+        do_sample=bool(args.do_sample),
+        temperature=float(args.temperature),
+        top_p=float(args.top_p),
+    )
+
+    out = model.generate(
+        input_ids=inputs["input_ids"],
+        attention_mask=inputs["attention_mask"],
+        generation_config=gen_cfg,
+        return_augmentation_mask=True,
+        pixel_values=inputs.get("pixel_values"),
+        image_grid_thw=inputs.get("image_grid_thw"),
+    )
+    sequences, augmentation_mask = out
+
+    # Decode only the completion part.
+    prompt_len = inputs["input_ids"].size(1)
+    completion_ids = sequences[0, prompt_len:].tolist()
+    memgen_completion_text = tokenizer.decode(completion_ids, skip_special_tokens=False)
+
+    # Also run the frozen backbone alone for reference (same prompt/images).
+    reasoner_out = model.reasoner.generate(
+        **inputs,
+        max_new_tokens=int(args.max_new_tokens),
+        do_sample=bool(args.do_sample),
+        temperature=float(args.temperature),
+        top_p=float(args.top_p),
+    )
+    baseline_text_full = processor.batch_decode(reasoner_out, skip_special_tokens=False)[0]
+    baseline_completion_text = baseline_text_full.split("<|im_start|>assistant", 1)[-1]
+
+    meta = {
+        "case_id": case_id,
+        "row_index": int(args.row_index),
+        "ckpt": str(args.ckpt),
+        "max_new_tokens": int(args.max_new_tokens),
+        "do_sample": bool(args.do_sample),
+        "temperature": float(args.temperature),
+        "top_p": float(args.top_p),
+        "max_prompt_aug_num": model_cfg["max_prompt_aug_num"],
+        "max_inference_aug_num": model_cfg["max_inference_aug_num"],
+        "prompt_latents_len": model_cfg["weaver"]["prompt_latents_len"],
+        "inference_latents_len": model_cfg["weaver"]["inference_latents_len"],
+    }
+
+    (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    (out_dir / "prompt.txt").write_text(prompt_text)
+    (out_dir / "memgen_completion.txt").write_text(memgen_completion_text)
+    (out_dir / "baseline_completion.txt").write_text(baseline_completion_text)
+
+    # Save augmentation decisions as CSV for plotting.
+    import pandas as pd
+
+    aug = augmentation_mask[0].detach().cpu().tolist()
+    df = pd.DataFrame({"step": list(range(len(aug))), "augmentation_decision": aug})
+    df.to_csv(out_dir / "augmentation_mask.csv", index=False)
+
+    # Plot the augmentation decisions for quick visualization in the paper.
+    # -100: no router action sampled; otherwise action id (or 0/1 for binary trigger).
+    import matplotlib.pyplot as plt
+
+    plt.figure(figsize=(6.2, 1.9))
+    plt.plot(df["step"], df["augmentation_decision"], linewidth=1.2)
+    plt.xlabel("Generation step (token index)")
+    plt.ylabel("Aug action id")
+    plt.title("MemGen augmentation decisions")
+    plt.tight_layout()
+    plt.savefig(out_dir / "augmentation_mask.png", dpi=200)
+    plt.savefig(out_dir / "augmentation_mask.pdf")
+
+
+if __name__ == "__main__":
+    main()

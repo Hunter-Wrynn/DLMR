@@ -1,6 +1,9 @@
 #!/bin/bash
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_DIR}"
 export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
@@ -74,8 +77,8 @@ if [[ "${MAX_SAMPLES}" != "0" ]]; then
 fi
 
 python -m accelerate.commands.launch \
-  --config_file=MemGen/configs/zero2.yaml \
+  --config_file=configs/zero2.yaml \
   --num_processes "${NUM_PROCESSES}" \
-  MemGen/main.py \
-  --cfg-path MemGen/configs/latent_memory/openmm.yaml \
+  main.py \
+  --cfg-path configs/latent_memory/openmm.yaml \
   --options "${OPTIONS[@]}"

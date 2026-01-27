@@ -1,0 +1,31 @@
+Multimodal large language models (MLLMs) have recently achieved impressive progress in integrating visual and textual information for complex reasoning tasks~\citep{shao2024visual,deng2025openvlthinker,wen2025reinforcement,agarwal2025gpt,jaech2024openai}.
+However, recent research indicates that as reasoning chains lengthen, MLLMs increasingly struggle to retain early visual evidence and intermediate reasoning states over long generations~\citep{sun2025mitigating,zhou2025learning,tu2026attention}.
+A key factor is that most MLLMs depend on a single growing context: the image is encoded once as a prefix, and intermediate reasoning states are maintained only through the generated text~\citep{ren2025beyond,xu2025llava}.
+This monolithic design makes it difficult to explicitly preserve and selectively reuse critical visual cues and intermediate inferences over extended generations, motivating a dedicated and reusable multimodal memory mechanism for long-horizon reasoning~\citep{yang2025look}.
+
+Existing approaches to complex multimodal reasoning can be broadly categorized into three paradigms.
+The first relies on inference scaling via task-specific supervision or verifiable-reward RL~\citep{liu2025visual,shen2025vlm,huang2025vision}, which can be sensitive to reward design and data coverage, 
+The second paradigm augments generation with retrieval-based mechanisms~\citep{yu2024visrag,kim2025unirag}. However, retrieval in this context is often coarse-grained or front-loaded, inflating the context window with distractors rather than sustaining a precise reasoning chain
+The third line of work intervenes in latent space by adding persistent latent contexts or memory tokens~\citep{yu2025vismem,bo2025agentic}, but typically uses an undifferentiated memory stream and lacks state-dependent, budgeted control over what to reuse.
+These gaps motivate a structured multimodal memory with explicit routing and budgeted reuse during generation.
+
+Humans solving vision-language reasoning problems typically rely on both rich perceptual cues and evolving logical states~\citep{najemnik2005optimal,wolpert2011principles,rayner2009eye}.
+Rather than processing the scene once and carrying everything forward in a single stream, people continually distill salient visual evidence and intermediate conclusions into a compact working memory, and selectively revisit the scene when the reasoning state demands it.
+This suggests that long-horizon multimodal reasoning benefits from an explicit mechanism to maintain and update reusable memories over the course of generation.
+
+Motivated by these observations, we introduce \emph{Dual-Latent Memory Routing} (DLMR), a plug-and-play mechanism that equips MLLMs with reusable multimodal memory for long-horizon vision-language reasoning.
+DLMR maintains two compact sets of learnable latent vectors (\emph{visual} and \emph{reasoning}) to explicitly separate reusable perceptual evidence from evolving logical constraints.
+Given the current context, a lightweight \emph{memory injector} contextualizes the selected latents into \emph{memory tokens}, which can be appended after the current context at runtime, leaving the backbone MLLM unchanged.
+On top of this, a discrete \emph{memory router} makes state-dependent decisions about \emph{what to reuse} (\emph{visual} or \emph{reasoning}) and \emph{how much to think} (a token budget), enabling controlled, budget-aware reuse instead of a single undifferentiated stream.
+As an initial diagnostic, we track the attention mass assigned to image tokens throughout generation: while the vanilla backbone quickly attenuates attention to visual tokens as decoding proceeds, DLMR maintains stronger attention in later steps, and this attention remains recoverable, suggesting an improved ability to revisit visual evidence when needed (Fig.~\ref{fig:attn_decay}).
+
+We also introduce a simple three-stage training recipe that progressively learns the dual latents, the injector, and the router while keeping the backbone frozen, making DLMR easy to integrate into existing MLLMs.
+Experiments on challenging long-horizon vision-language reasoning benchmarks show that DLMR improves task performance under controlled inference budgets, with only a small number of additional trainable parameters.
+Finally, we provide analyses of routing behavior and memory specialization, illustrating when the model prefers visual memory or reasoning memory and how it allocates its thinking budget over the course of generation.
+
+\noindent \textbf{Contributions.} Our main contributions are:
+\begin{itemize}
+  \item We propose \emph{Dual-Latent Memory Routing} (DLMR), a plug-and-play multimodal memory mechanism that separates reusable perceptual evidence from evolving logical constraints for long-horizon reasoning.
+  \item We design a lightweight memory injector and a discrete memory router which, conditioned on the current context, select the memory type and a token budget, enabling controlled memory reuse with minimal changes to the backbone.
+  \item We introduce a three-stage training recipe and provide empirical results and analyses that demonstrate improved long-horizon performance and better ability to revisit visual evidence.
+\end{itemize}

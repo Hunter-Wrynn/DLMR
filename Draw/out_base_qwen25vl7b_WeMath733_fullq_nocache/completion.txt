@@ -1,0 +1,4 @@
+To solve the problem, we need to analyze the geometric properties and relationships in the given triangular prism \(ABC-A_1B_1C_1\).
+
+### Step 1: Understanding the Geometry
+The triangular prism \(ABC-A_1B_1C_1\) has two equilateral triangles as its its
