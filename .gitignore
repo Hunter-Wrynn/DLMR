@@ -5,7 +5,6 @@ __pycache__/
 # 如果模型文件太大，Git传不上去，也要忽略
 *.pth
 *.ckpt
-/data
 /dataset
 /results
 /trainer_output

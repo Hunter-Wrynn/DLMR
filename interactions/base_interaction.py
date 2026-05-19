@@ -46,5 +46,5 @@ class InteractionManager(ABC):
         ))
     
     @abstractmethod
-    def run_agent_loop(self, gen_batch: InteractionDataProto) -> InteractionDataProto:
+    def run_generation_loop(self, gen_batch: InteractionDataProto) -> InteractionDataProto:
         ...

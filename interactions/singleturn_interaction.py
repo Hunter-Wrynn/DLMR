@@ -20,7 +20,6 @@ class SingleTurnInteractionManager(InteractionManager):
         super().__init__(
             tokenizer, actor_rollout_wg, config, is_validation
         )
-        # generation configs for agent
         self.generation_config = GenerationConfig(
             do_sample=self.config.do_sample,
             max_new_tokens=self.config.max_response_length,
@@ -89,7 +88,7 @@ class SingleTurnInteractionManager(InteractionManager):
         
         return {'responses': responses[:, :max_len], 'responses_with_info_mask': responses_with_info_mask[:, :max_len]}
     
-    def run_agent_loop(self, gen_batch: InteractionDataProto) -> InteractionDataProto:
+    def run_generation_loop(self, gen_batch: InteractionDataProto) -> InteractionDataProto:
         
         initial_input_ids = gen_batch.batch["input_ids"]
         original_left_side = {'input_ids': initial_input_ids[:, -self.config.max_start_length:]}

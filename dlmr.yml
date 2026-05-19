@@ -1,0 +1,24 @@
+name: dlmr
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - accelerate==1.10.1
+      - datasets==4.0.0
+      - numpy==2.3.5
+      - omegaconf==2.3.0
+      - peft==0.17.1
+      - safetensors==0.7.0
+      - Pillow==10.4.0
+      - pyarrow==17.0.0
+      - qwen-vl-utils==0.0.14
+      - tensorboard==2.20.0
+      - torch==2.7.1
+      - torchvision==0.22.1
+      - deepspeed==0.17.5
+      - tqdm==4.67.1
+      - transformers==4.55.4
+      - trl==0.21.0
+      - wandb==0.23.0

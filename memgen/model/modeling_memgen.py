@@ -1,4 +1,5 @@
 import logging
+import importlib.util
 from typing import Union, Optional
 
 import random
@@ -7,8 +8,6 @@ import torch.nn as nn
 import torch.distributed as dist
 import torch.nn.functional as F
 from transformers import (
-    AutoModelForCausalLM, 
-    AutoTokenizer,
     GenerationConfig,
     DynamicCache
 )
@@ -23,7 +22,6 @@ from memgen.model.modeling_utils import (
 from memgen.model.trigger import MemGenTrigger
 from memgen.model.weaver import MemGenWeaver
 from memgen.utils import (
-    CONVERSATION_TEMPLATE,
     fix_model_parameters,
     load_state_dict_from_safetensor,
 )
@@ -150,10 +148,6 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             logging.info(
                 f"Tokenizer has no pad token. Using EOS token ({self.tokenizer.eos_token}) as pad token."
             )
-
-        if not self.is_vlm:
-            # Normalize the tokenizer's chat template
-            self.tokenizer.chat_template = CONVERSATION_TEMPLATE
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
         if hasattr(self.reasoner, "gradient_checkpointing_enable"):
@@ -490,7 +484,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         **kwargs
     ) -> tuple[torch.FloatTensor, torch.LongTensor]:
         """
-        Forward pass for single-turn instructional data (no multi-turn conversation required).
+        Forward pass for one multimodal SFT sample.
 
         This method is used for instruction-following tasks (SFT), where the input
         consists of a single instruction and the corresponding labels. It directly
@@ -508,95 +502,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 - labels: The same as input labels, used for loss computation.
         """
         logits, preserve_loss = self._forward(input_ids, attention_mask, labels, **kwargs)
-        # For Instruction SFT, labels remain the same as input
+        # Labels already contain the multimodal SFT supervision mask from the collator.
         return logits, labels, preserve_loss
-
-    def _conversational_forward(
-        self, 
-        input_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        labels: torch.Tensor,   
-        **kwargs
-    ) -> tuple[torch.FloatTensor, torch.LongTensor]:
-        """
-        Forward pass for conversational (multi-turn) data.
-
-        Multi-turn forward is constructed by sequentially calling the single-turn forward
-        for each conversation turn. Latents inserted in turn i-1 are not visible to turn i.
-
-        Args:
-            input_ids (torch.Tensor): Input token IDs, shape (1, seq_len). Batch size must be 1.
-            attention_mask (torch.Tensor): Attention mask for input tokens.
-            labels (torch.Tensor): Target labels for supervised fine-tuning (-100 for ignore positions).
-            **kwargs: Additional arguments passed to `_forward`.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]:
-                - all_logits: Logits for the entire sequence, with zeros for unsupervised positions.
-                - all_labels: Labels for the entire sequence, with -100 for unsupervised positions.
-        """
-        assert input_ids.shape[0] == 1, "Conversational SFT currently only supports batch_size = 1"
-        seq_len = input_ids.shape[1]
-        vocab_size = self.config.vocab_size
-        device = input_ids.device
-
-        # Identify single-turn segments within the conversation based on labels
-        label_row = labels[0]
-        should_supervise = label_row != -100
-        if not should_supervise.any():
-            raise ValueError("At least one completion segment is required")
-
-        # Compute the start and end indices of valid supervised segments
-        valid_mask = should_supervise.int()
-        diff = torch.diff(torch.cat([torch.tensor([0], device=device), valid_mask]))
-        valid_starts = (diff == 1).nonzero(as_tuple=True)[0].tolist()  # Transition 0 -> 1
-        ends = (diff == -1).nonzero(as_tuple=True)[0].tolist()          # Transition 1 -> 0
-        if len(ends) < len(valid_starts):
-            ends.append(seq_len)
-        assert len(valid_starts) == len(ends)
-        
-        # Build triplets (start of previous segment, start of supervised segment, end of supervised segment)
-        triplets = []
-        start = 0
-        for s, e in zip(valid_starts, ends):
-            triplets.append((start, s, e))
-            start = e
-        
-        # If there are more segments than allowed, randomly select self.max_prompt_aug_num segments
-        if len(triplets) <= self.config.max_prompt_aug_num:
-            select_turns = [1] * len(triplets)
-        else:
-            triplets_num = len(triplets)
-            selected_indices = set(random.sample(range(triplets_num), self.config.max_prompt_aug_num))
-            select_turns = [1 if i in selected_indices else 0 for i in range(triplets_num)]
-
-        # Initialize tensors to store logits and labels for the entire sequence
-        all_logits = torch.zeros(1, seq_len, vocab_size, device=device)
-        all_labels = torch.full((1, seq_len), -100, device=device)
-        preserve_loss_total = torch.zeros((), device=device, dtype=torch.float32)
-
-        # Loop over each conversation turn and perform single-turn forward if supervised
-        for triplet, should_supervise in zip(triplets, select_turns):
-            start, valid_start, end = triplet
-            if should_supervise:
-                cur_input_ids = input_ids[0, :end].unsqueeze(0)
-                cur_attention = attention_mask[0, :end].unsqueeze(0)
-                # cur_labels only used for _forward, does not represent the true supervision range
-                cur_labels = labels[0, :end].clone().unsqueeze(0)
-                cur_labels[0, :valid_start] = -100  # Mask tokens before supervision start
-
-                # Single-turn forward for the current conversation segment
-                logits, preserve_loss = self._forward(cur_input_ids, cur_attention, cur_labels, **kwargs)
-                preserve_loss_total = preserve_loss_total + preserve_loss.to(preserve_loss_total.dtype)
-                
-                # Update overall logits and labels with the results of this segment
-                all_logits[0, start:end, :] = logits[0, start:end, :]
-                all_labels[0, start:end] = labels[0, start:end]
-
-        # Return logits and labels:
-        # - supervised positions retain computed logits and original labels
-        # - unsupervised positions have logits = 0 and labels = -100
-        return all_logits, all_labels, preserve_loss_total
 
     def forward(
         self, 
@@ -605,17 +512,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         labels: torch.Tensor,
         **kwargs
     ) -> MemGenOutputWithPast:  
-        tokenizer = self.tokenizer
-
         # Ensure labels are provided, required for training the reasoning processor
         assert labels is not None, "Reasoning Processor requires input labels for training"
         
-        # Determine whether the input is single-turn (instruction) or multi-turn (conversation)
+        # Multimodal SFT uses collator-provided supervision masks directly.
         forward_func = self._instructional_forward
-        if not self.is_vlm and self._is_conversation(input_ids, tokenizer):
-            # For conversational data, mask assistant tokens in labels
-            labels = self._postprocess_assistant_labels(input_ids, labels, tokenizer)
-            forward_func = self._conversational_forward
         
         batch_size = 1  # Currently process one sequence per batch
         iter_num = input_ids.size(0) // batch_size
@@ -627,7 +528,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             batch_attention_mask = attention_mask[i * batch_size: (i + 1) * batch_size]
             batch_labels = labels[i * batch_size: (i + 1) * batch_size]
 
-            # Call the appropriate forward function (instruction or conversation)
+            # Call the multimodal SFT forward function.
             batch_logits, batch_supervised_labels, batch_preserve_loss = forward_func(
                 input_ids=batch_input_ids,
                 attention_mask=batch_attention_mask,
@@ -651,6 +552,12 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         if preserve_losses:
             preserve = torch.stack([x.to(loss.dtype) for x in preserve_losses]).mean()
             loss = loss + preserve
+        if self.training:
+            # Stage2 SFT samples can choose different latent banks per rank. Keep both
+            # latent banks attached to autograd so DDP/ZeRO sees a consistent graph.
+            loss = loss + 0.0 * (
+                self.weaver.prompt_query_latents.sum() + self.weaver.inference_query_latents.sum()
+            )
 
         # Return model outputs
         outputs = MemGenOutputWithPast(loss=loss, logits=all_logits)
@@ -963,6 +870,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # base LLM
         model_name = config_dict.get("model_name")
         attn_impl = config_dict.get("attn_implementation", "flash_attention_2")
+        if attn_impl == "flash_attention_2" and importlib.util.find_spec("flash_attn") is None:
+            logging.warning("flash_attn is not installed; falling back to attn_implementation='sdpa'.")
+            attn_impl = "sdpa"
         torch_dtype = torch.bfloat16
 
         # max augment numbers
@@ -989,8 +899,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         trigger_lora_config_dict = trigger_config.get("lora_config", None)
         trigger_model_name = trigger_config.get("model_name", None)
 
-        # 构造 MemGenConfig
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForVision2Seq, AutoProcessor, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForVision2Seq, AutoProcessor
         base_config = AutoConfig.from_pretrained(model_name)
         memgen_config = MemGenConfig.from_pretrained(
             model_name, 
@@ -1015,38 +924,24 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         )
         
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
-        if is_vlm:
-            base_model = AutoModelForVision2Seq.from_pretrained(
-                model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-            )
-            base_processing_class = AutoProcessor.from_pretrained(model_name)
-        else:
-            base_model = AutoModelForCausalLM.from_pretrained(
-                model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-            )
-            base_processing_class = AutoTokenizer.from_pretrained(model_name)
+        if not is_vlm:
+            raise ValueError("The cleaned DLMR code expects a vision-language backbone.")
+        base_model = AutoModelForVision2Seq.from_pretrained(
+            model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
+        )
+        base_processing_class = AutoProcessor.from_pretrained(model_name)
 
         if weaver_model_name != model_name:
-            if is_vlm:
-                weaver_model = AutoModelForVision2Seq.from_pretrained(
-                    weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-                )
-            else:
-                weaver_model = AutoModelForCausalLM.from_pretrained(
-                    weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-                )
+            weaver_model = AutoModelForVision2Seq.from_pretrained(
+                weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
+            )
         else:
             weaver_model = base_model
         
         if trigger_model_name != model_name:
-            if is_vlm:
-                trigger_model = AutoModelForVision2Seq.from_pretrained(
-                    trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-                )
-            else:
-                trigger_model = AutoModelForCausalLM.from_pretrained(
-                    trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
-                )
+            trigger_model = AutoModelForVision2Seq.from_pretrained(
+                trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
+            )
         else:
             trigger_model = base_model
         

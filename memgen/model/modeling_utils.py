@@ -13,7 +13,6 @@ from transformers.modeling_utils import PreTrainedModel
 from memgen.model.trigger import MemGenTrigger
 from memgen.model.weaver import MemGenWeaver
 from memgen.utils import (
-    CONVERSATION_TEMPLATE,
     fix_model_parameters,
     open_model_parameters
 )
@@ -76,7 +75,7 @@ class MemGenLoraSwitchMixin:
 
         # When using gradient checkpointing, torch checkpoint requires at least one input with requires_grad=True,
         # otherwise gradients for parameters inside the checkpointed blocks can become None (and the loss can end up
-        # detached). TRL handles this for top-level PeftModel, but MemGen wraps PeftModel inside components.
+        # detached). TRL handles this for top-level PeftModel, but this project wraps PeftModel inside components.
         enable_input_grads = getattr(component.model, "enable_input_require_grads", None)
         if callable(enable_input_grads):
             enable_input_grads()
@@ -103,51 +102,6 @@ class MemGenGenerationMixin(GenerationMixin):
         position_ids = (attention_mask.cumsum(-1) - 1).clamp(min=0)
         position_ids.masked_fill_(attention_mask == 0, 0)
         return position_ids
-
-    def _is_conversation(self, input_ids: torch.Tensor, tokenizer) -> bool:
-        if len(input_ids.shape) != 2:
-            raise ValueError("input_ids must be a 2D tensor of shape (batch_size, seq_len)")
-        
-        seq = input_ids[0].tolist()
-
-        # Encode the special tokens to obtain their ID sequences
-        im_start_ids = tokenizer.encode("<|im_start|>", add_special_tokens=False)
-        im_end_ids   = tokenizer.encode("<|im_end|>",   add_special_tokens=False)
-
-        # Check if the sequence contains at least one <|im_start|> and one <|im_end|>
-        has_start = any(seq[i:i+len(im_start_ids)] == im_start_ids for i in range(len(seq) - len(im_start_ids) + 1))
-        has_end   = any(seq[i:i+len(im_end_ids)]   == im_end_ids   for i in range(len(seq) - len(im_end_ids) + 1))
-
-        return has_start and has_end
-
-    def _postprocess_assistant_labels(
-        self,
-        input_ids: torch.Tensor,
-        labels: torch.Tensor,
-        tokenizer
-    ) -> torch.Tensor:
-        if tokenizer.chat_template != CONVERSATION_TEMPLATE:
-            raise ValueError(
-                "Invalid tokenizer.chat_template detected.\n"
-                f"Expected:\n{CONVERSATION_TEMPLATE}\n\n"
-                f"Got:\n{tokenizer.chat_template}\n\n"
-                "Please ensure that you are using the correct conversation template."
-            )
-        
-        # Encode the token sequence for "<|im_start|>assistant\n"
-        pattern_ids: list[int] = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
-
-        batch_size, seq_len = input_ids.shape
-        new_labels = labels.clone()
-
-        for b in range(batch_size):
-            seq = input_ids[b].tolist()
-            for i in range(len(seq) - len(pattern_ids) + 1):
-                # Mask positions matching the pattern
-                if seq[i : i + len(pattern_ids)] == pattern_ids:
-                    new_labels[b, i : i + len(pattern_ids)] = -100
-
-        return new_labels
 
     def _check_ends_with_delimiter(
         self, input_ids: torch.Tensor, tokenizer, delimiters: list[str]

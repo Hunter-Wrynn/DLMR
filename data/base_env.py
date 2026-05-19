@@ -1,8 +1,8 @@
 from abc import ABC, abstractmethod
-from typing import Literal, Dict, Tuple
+from typing import Literal
 
 class BaseEnv(ABC):
-    ENV_CARD: Literal["STATIC", "DYNAMIC"] = None
+    ENV_CARD: Literal["STATIC"] = None
 
     def __init__(self, config):
         self.config = config
@@ -15,24 +15,3 @@ class BaseEnv(ABC):
 
 class StaticEnv(BaseEnv):
     ENV_CARD = "STATIC"
-    
-
-class DynamicEnv(BaseEnv):
-    ENV_CARD = "DYNAMIC"
-    
-    @abstractmethod
-    def set_env(self, task_config: Dict) -> Tuple[str, str]:  
-        ...
-
-    @classmethod
-    @abstractmethod
-    def preprocess_action(self, action: str) -> str:
-        ...
-    
-    @abstractmethod
-    def step(self, action: str) -> Tuple[str, bool]:
-        ...
-    
-    @abstractmethod
-    def feedback(self) -> Tuple[float, bool]:
-        ...
