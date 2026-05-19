@@ -2,16 +2,18 @@
 
 set -euo pipefail
 
-export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
+export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
+MODEL="${MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+NUM_PROCESSES="${NUM_PROCESSES:-1}"
 
-python -m accelerate.commands.launch \
-  --config_file=configs/zero2.yaml \
-  --num_processes 4 \
-  main.py \
+LAUNCH_CMD=(python main.py)
+if [[ "${USE_ACCELERATE:-0}" == "1" || "${NUM_PROCESSES}" != "1" ]]; then
+  LAUNCH_CMD=(python -m accelerate.commands.launch --config_file=configs/zero2.yaml --num_processes "${NUM_PROCESSES}" main.py)
+fi
+
+"${LAUNCH_CMD[@]}" \
   --cfg-path configs/latent_memory/openmm_stage1.yaml \
   --options \
   model.model_name ${MODEL} \
@@ -21,4 +23,3 @@ python -m accelerate.commands.launch \
   run.train_stage1 True \
   run.train_weaver False \
   run.train_trigger False
-

@@ -10,30 +10,6 @@ from safetensors import safe_open
 import torch.nn as nn
 from torch.utils.tensorboard import SummaryWriter
 
-
-# ===== chat template =====
-
-# from https://huggingface.co/HuggingFaceTB/SmolLM3-3B/blob/main/chat_template.jinja
-CONVERSATION_TEMPLATE = r"""
-{# ───── main loop ───── #}
-{%- for message in messages -%}
-    {%- set content = message.content if message.content is string else "" -%}
-    {%- if (message.role == "user") or (message.role == "system") -%}
-        {{ "<|im_start|>" + message.role + "\n"  + content + "<|im_end|>\n" }}
-    {%- elif message.role == "assistant" -%}
-        {%- generation -%}
-        {{ "<|im_start|>assistant\n" + content + "<|im_end|>\n" }}
-        {%- endgeneration -%}
-    {%- elif message.role == "tool" -%}
-    {{ "<|im_start|>" + "user\n"  + content + "<|im_end|>\n" }}
-    {%- endif -%}
-{%- endfor -%}
-{# ───── generation prompt ───── #}
-{%- if add_generation_prompt -%}
-    {{ "<|im_start|>assistant\n" }}
-{%- endif -%}
-""".strip()
-
 # ===== torch part =====
 def load_state_dict_from_safetensor(model_path) -> Dict:
     """Load a safetensor file from the given path and return a state_dict.
@@ -107,7 +83,7 @@ class StaticEvalRecorder:
         Args:
             completions (List[str]): The model's answers (outputs).
             examples (List[Dict]): Each completion's corresponding question and related attributes.
-                Each example is expected to contain the keys: "prompt" and "solution".
+                Each example is expected to contain a target field such as "solution" or "answer".
         """
         # Extract all keys from the first example
         keys = [key for key in examples[0]]
@@ -177,75 +153,6 @@ class StaticEvalRecorder:
             mean_metrics = self.get_mean_metrics()
             for name, value in mean_metrics.items():
                 self.writer.add_scalar(name + "_final", value, global_step=self.metric_counts[name])
-
-
-@dataclass
-class DynamicEvalRecorder:
-    log_file: Optional[str] = None  # path to the txt log file
-    writer: object = field(default=None)  # TensorBoard SummaryWriter
-
-    def __post_init__(self):
-        if self.log_file is None:
-            raise ValueError("log_file path must be provided")
-
-        # Ensure the directory for the log file exists
-        os.makedirs(os.path.dirname(self.log_file), exist_ok=True)
-        self.logger = logging.getLogger("DynamicEvalRecorder")
-
-        # Internal counters
-        self._total_reward = 0.0
-        self._count = 0
-
-        # Initialize the file (clear previous content if any)
-        with open(self.log_file, "w", encoding="utf-8") as f:
-            f.write("DynamicEvalRecorder Log\n\n")
-
-    def record_batch(self, conversations: List[str], rewards: List[float]):
-        """Record a batch of conversations and their associated rewards.
-
-        Args:
-            conversations (List[str]): List of conversation texts.
-            rewards (List[float]): List of reward values corresponding to conversations.
-        """
-        if len(conversations) != len(rewards):
-            raise ValueError("conversations and rewards must have the same length")
-
-        # Append batch results to the log file
-        with open(self.log_file, "a", encoding="utf-8") as f:
-            for conv, rew in zip(conversations, rewards):
-                f.write(f"Conversation:\n{conv}\n")
-                f.write(f"Reward: {rew:.4f}\n")
-                f.write("-" * 40 + "\n")
-
-                # Update statistics
-                self._total_reward += rew
-                self._count += 1
-
-        # Compute running average reward
-        avg_reward = self._total_reward / self._count if self._count > 0 else 0.0
-
-        # Write running average to TensorBoard
-        if self.writer is not None:
-            self.writer.add_scalar("reward/avg", avg_reward, self._count)
-
-        # Log summary info
-        self.logger.info(f"Recorded {len(conversations)} items, avg_reward={avg_reward:.4f}")
-
-    def finalize(self):
-        """Finalize evaluation: write final average reward to both log file and TensorBoard."""
-        # Compute final average reward
-        avg_reward = self._total_reward / self._count if self._count > 0 else 0.0
-
-        # Append final result to log file
-        with open(self.log_file, "a", encoding="utf-8") as f:
-            f.write("\nFinal Results\n")
-            f.write("=" * 40 + "\n")
-            f.write(f"Average Reward: {avg_reward:.4f}\n")
-
-        # Write final result to TensorBoard
-        if self.writer:
-            self.writer.add_scalar("ave_reward_final", avg_reward, global_step=self._count)
-
 
 # --- helper functions ---
 def create_tensorboard(save_dir: str):

@@ -1,6 +1,7 @@
 import argparse
 from datetime import datetime
 import os
+from pathlib import Path
 import random
 
 import numpy as np
@@ -28,7 +29,7 @@ def set_seed(random_seed: int, use_gpu: bool):
     print(f"set seed: {random_seed}")
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Memory Generator")
+    parser = argparse.ArgumentParser(description="DLMR multimodal memory training and evaluation")
 
     parser.add_argument("--cfg-path", required=True, help="path to configuration file.")
     parser.add_argument(
@@ -48,7 +49,7 @@ def build_working_dir(config: Config) -> str:
     # parent dir: <train/evaluate>/<dataset_name>/<reasoner_model_name>
     mode = config.run_cfg.mode
     dataset_name = config.dataset_cfg.name
-    model_name = config.model_cfg.model_name.split("/")[1]
+    model_name = Path(str(config.model_cfg.model_name)).name
     parent_dir = os.path.join("results", mode, dataset_name, model_name)
 
     # name: <prompt_aug_num>_<prompt_latents_len>_<inference_aug_num>_<inference_latents_len>_<timestamp>

@@ -6,7 +6,7 @@ set -euo pipefail
 # If your network is unstable, you can enable your proxy in the shell first (e.g. `proxy_on`)
 # and set OFFLINE=0 to allow downloads.
 
-HF_HOME="${HF_HOME:-/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface}"
+HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
 export HF_HOME
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME}" # deprecated but kept for compatibility
 
@@ -16,9 +16,9 @@ if [[ "${OFFLINE}" == "1" ]]; then
   export TRANSFORMERS_OFFLINE=1
 fi
 
-PYTHON="${PYTHON:-/home/xiaoyicheng/miniconda3/envs/vilma/bin/python}"
-PARQUET="${PARQUET:-/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet}"
-IMAGE_ROOT="${IMAGE_ROOT:-/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip}"
+PYTHON="${PYTHON:-python}"
+PARQUET="${PARQUET:-/root/storage/mahaoxuan.mhx/dataset/Openmm/parquet/WeMath.parquet}"
+IMAGE_ROOT="${IMAGE_ROOT:-/root/storage/mahaoxuan.mhx/dataset/Openmm/image_zip}"
 
 ROW_INDEX="${ROW_INDEX:-4184}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-2048}"
@@ -26,6 +26,7 @@ LAST_K_LAYERS="${LAST_K_LAYERS:-4}"
 DEVICE_MAP="${DEVICE_MAP:-auto}"
 DTYPE="${DTYPE:-bfloat16}"
 
+MODEL_DIR="${MODEL_DIR:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-7B-Instruct}"
 MODEL_SNAPSHOT_DIR="${MODEL_SNAPSHOT_DIR:-$HF_HOME/hub/models--Qwen--Qwen2.5-VL-7B-Instruct/snapshots}"
 if [[ -z "${MODEL_DIR:-}" ]]; then
   if [[ -d "$MODEL_SNAPSHOT_DIR" ]]; then
@@ -58,4 +59,3 @@ exec "$PYTHON" Paper/Introduction/visual_forgetting.py \
   --device-map "$DEVICE_MAP" \
   --dtype "$DTYPE" \
   ${EXTRA_ARGS:-}
-

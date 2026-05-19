@@ -1,5 +1,4 @@
 from trl import GRPOTrainer, GRPOConfig
-from trl.data_utils import maybe_apply_chat_template 
 from trl.models import unwrap_model_for_generation, create_reference_model   
 from trl.trainer.utils import selective_log_softmax
 from transformers import (
@@ -100,9 +99,13 @@ class TriggerGRPOTrainer(GRPOTrainer):
         self.max_blank_image_warnings: int = 20
         self._blank_image_warning_count: int = 0
 
-        # If PEFT configuration is not provided, create a reference model based on the initial model.
-        ref_model = create_reference_model(model.trigger)
-        self.ref_model = self.accelerator.prepare_model(ref_model, evaluation_mode=True)
+        self.efficiency_reward_weight = float(getattr(self.args, "efficiency_reward_weight", 1.0))
+
+        if self.beta != 0.0:
+            ref_model = create_reference_model(model.trigger)
+            self.ref_model = self.accelerator.prepare_model(ref_model, evaluation_mode=True)
+        else:
+            self.ref_model = None
         pad_token_id = getattr(self.processing_class, "pad_token_id", None)
         if pad_token_id is None and hasattr(self.processing_class, "tokenizer"):
             pad_token_id = self.processing_class.tokenizer.pad_token_id
@@ -204,30 +207,23 @@ class TriggerGRPOTrainer(GRPOTrainer):
 
     def _build_prompt_inputs(self, inputs: list[dict[str, Union[torch.Tensor, Any]]]) -> tuple[list[str], dict[str, torch.Tensor]]:
         prompts_text: list[str] = []
-        images_batch: Optional[list[list[Image.Image]]] = None
+        images_batch: list[list[Image.Image]] = []
         num_images: Optional[list[int]] = None
 
-        is_vlm = hasattr(self.processing_class, "tokenizer")
-        if is_vlm:
-            images_batch = []
-            for example in inputs:
-                messages = example.get("messages")
-                if messages is None:
-                    raise ValueError("Multimodal GRPO expects `messages` in dataset examples.")
-                prompt_messages = self._extract_prompt_messages(messages)
-                normalized_messages, images = self._normalize_messages_and_load_images(prompt_messages)
-                prompt_text = self.processing_class.apply_chat_template(
-                    normalized_messages, tokenize=False, add_generation_prompt=True
-                )
-                prompts_text.append(prompt_text)
-                images_batch.append(images)
-        else:
-            for example in inputs:
-                template_out = maybe_apply_chat_template(example, self.processing_class)
-                prompt_text = template_out.get("prompt") or template_out.get("text")
-                if prompt_text is None:
-                    raise KeyError(f"maybe_apply_chat_template returned keys {list(template_out.keys())}, missing prompt/text")
-                prompts_text.append(prompt_text)
+        if not hasattr(self.processing_class, "tokenizer"):
+            raise ValueError("DLMR router GRPO expects a vision-language processor and multimodal `messages`.")
+
+        for example in inputs:
+            messages = example.get("messages")
+            if messages is None:
+                raise ValueError("Multimodal GRPO expects `messages` in dataset examples.")
+            prompt_messages = self._extract_prompt_messages(messages)
+            normalized_messages, images = self._normalize_messages_and_load_images(prompt_messages)
+            prompt_text = self.processing_class.apply_chat_template(
+                normalized_messages, tokenize=False, add_generation_prompt=True
+            )
+            prompts_text.append(prompt_text)
+            images_batch.append(images)
 
         processor_kwargs: dict[str, Any] = dict(
             text=prompts_text,
@@ -235,20 +231,17 @@ class TriggerGRPOTrainer(GRPOTrainer):
             padding=True,
             add_special_tokens=False,
         )
-        if images_batch is not None:
-            processor_kwargs["images"] = images_batch
+        processor_kwargs["images"] = images_batch
 
-        if hasattr(self.processing_class, "tokenizer"):
-            self.processing_class.tokenizer.padding_side = "left"
+        self.processing_class.tokenizer.padding_side = "left"
 
         try:
             prompt_inputs = self.processing_class(**processor_kwargs, padding_side="left")
         except TypeError:
             prompt_inputs = self.processing_class(**processor_kwargs)
 
-        if images_batch is not None:
-            num_images = [len(images) for images in images_batch]
-            prompt_inputs["num_images"] = num_images
+        num_images = [len(images) for images in images_batch]
+        prompt_inputs["num_images"] = num_images
 
         return prompts_text, prompt_inputs
 
@@ -279,10 +272,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
                 return None
             if not isinstance(image_grid_thw, torch.Tensor) or image_grid_thw.numel() == 0:
                 return None
-            if hasattr(base_model, "trigger"):
-                trigger_obj = base_model.trigger
-            else:
-                trigger_obj = base_model
+            trigger_obj = base_model.trigger if hasattr(base_model, "trigger") else base_model
             peft_model = getattr(trigger_obj, "model", None)
             peft_base_model = getattr(peft_model, "base_model", None)
             inner_model = getattr(peft_base_model, "model", None)
@@ -300,18 +290,19 @@ class TriggerGRPOTrainer(GRPOTrainer):
         if position_ids is None:
             position_ids = generate_position_ids(attention_mask)
 
-        if hasattr(base_model, "trigger"):
-            augmentation_logits = base_model.trigger(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-            )
-        else:
+        trigger_module = base_model.trigger if hasattr(base_model, "trigger") else base_model
+        if not hasattr(trigger_module, "model") or not hasattr(trigger_module, "output_layer"):
             raise AttributeError(
-                f"TriggerGRPOTrainer expects model to have `.trigger`, got {type(base_model)}"
+                "TriggerGRPOTrainer expects a MemGenModel with `.trigger` or a MemGenTrigger, "
+                f"got {type(base_model)}"
             )
+        augmentation_logits = trigger_module(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+        )
 
         clipped_logits = augmentation_logits[:, prompt_len - 1 : -1]
         assert clipped_logits.shape[:-1] == augmentation_mask.shape
@@ -337,21 +328,8 @@ class TriggerGRPOTrainer(GRPOTrainer):
 
         invalid_augmentation_id = -100
 
-        # modified: pop those keys for generation
-        batch_gen_keys = []
-        if "tools_kwargs" in inputs[0]:  # tool-integrated     
-            batch_gen_keys.append("tools_kwargs")
-        if "interaction_kwargs" in inputs[0]:  # interaction args
-            batch_gen_keys.append("interaction_kwargs")
-        if "agent_name" in inputs[0]:  # agent name
-            batch_gen_keys.append("agent_name")    
-        if "env" in inputs[0]:  
-            batch_gen_keys.append("env")
-        
         # build generation batch
         gen_batch = InteractionDataProto()
-        for key in batch_gen_keys:  
-            gen_batch.no_tensor_batch[key] = [x[key] for x in inputs]
 
         prompts_text, prompt_inputs = self._build_prompt_inputs(inputs)
                
@@ -367,10 +345,6 @@ class TriggerGRPOTrainer(GRPOTrainer):
         # NOTE: For Qwen2.5-VL style processors, truncating `input_ids` can cut through the expanded image tokens
         # while leaving `pixel_values/image_grid_thw` intact, which triggers a hard mismatch error at runtime.
         # Rely on dataset filtering instead of truncation for multimodal GRPO.
-        if self.max_prompt_length is not None and not hasattr(self.processing_class, "tokenizer"):
-            prompt_ids = prompt_ids[:, -self.max_prompt_length :]
-            prompt_mask = prompt_mask[:, -self.max_prompt_length :]
-
         gen_batch.batch["input_ids"] = prompt_ids.to(device) 
         gen_batch.batch["attention_mask"] = prompt_mask.to(device)
         if isinstance(pixel_values, torch.Tensor):
@@ -592,7 +566,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
             # Assume the first reward func is accuracy-like with exact 1.0 for correct.
             accuracy = rewards_per_func[:, 0].to(torch.float32)
             is_correct = accuracy >= 0.999
-            efficiency_reward = efficiency * is_correct.float()
+            efficiency_reward = self.efficiency_reward_weight * efficiency * is_correct.float()
             rewards = rewards + efficiency_reward.to(rewards.dtype)
         except Exception:
             efficiency_reward = None
@@ -660,6 +634,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         if efficiency_reward is not None:
             agg_eff = self.accelerator.gather(efficiency_reward)
             self._metrics[mode]["rewards/efficiency_reward/mean"].append(agg_eff.float().mean().item())
+            self._metrics[mode]["rewards/efficiency_reward/weight"].append(self.efficiency_reward_weight)
         if mean_token_num is not None:
             agg_tok = self.accelerator.gather(mean_token_num)
             self._metrics[mode]["router/mean_token_num"].append(agg_tok.float().mean().item())

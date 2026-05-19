@@ -4,16 +4,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_DIR}"
-export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
+export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-REASONER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
-WEAVER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
-TRIGGER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
-LOAD_WEAVER_PATH="${LOAD_WEAVER_PATH:-/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/results/train/openmm/Qwen2.5-VL-3B-Instruct/pn=1_pl=8_in=5_il=16_20260120-175511}"
+REASONER_MODEL="${REASONER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+WEAVER_MODEL="${WEAVER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+TRIGGER_MODEL="${TRIGGER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+LOAD_WEAVER_PATH="${LOAD_WEAVER_PATH:-}"
 STAGE1_LATENTS_PATH="${STAGE1_LATENTS_PATH:-}"
-NUM_PROCESSES="${NUM_PROCESSES:-8}"
+NUM_PROCESSES="${NUM_PROCESSES:-1}"
 NUM_GENERATIONS="${NUM_GENERATIONS:-4}"
 PER_DEVICE_TRAIN_BS="${PER_DEVICE_TRAIN_BS:-4}"
 PER_DEVICE_EVAL_BS="${PER_DEVICE_EVAL_BS:-4}"
@@ -63,7 +62,7 @@ OPTIONS=(
 )
 
 if [[ -n "${STAGE1_LATENTS_PATH}" ]]; then
-  OPTIONS+=(model.load_latents_path "${STAGE1_LATENTS_PATH}")
+  echo "WARNING: Ignoring STAGE1_LATENTS_PATH for Stage3; LOAD_WEAVER_PATH already contains Stage2-trained latents." >&2
 fi
 
 if [[ "${MAX_STEPS}" != "0" ]]; then
@@ -76,9 +75,11 @@ if [[ "${MAX_SAMPLES}" != "0" ]]; then
   OPTIONS+=(dataset.grpo.max_samples "${MAX_SAMPLES}")
 fi
 
-python -m accelerate.commands.launch \
-  --config_file=configs/zero2.yaml \
-  --num_processes "${NUM_PROCESSES}" \
-  main.py \
+LAUNCH_CMD=(python main.py)
+if [[ "${USE_ACCELERATE:-0}" == "1" || "${NUM_PROCESSES}" != "1" ]]; then
+  LAUNCH_CMD=(python -m accelerate.commands.launch --config_file=configs/zero2.yaml --num_processes "${NUM_PROCESSES}" main.py)
+fi
+
+"${LAUNCH_CMD[@]}" \
   --cfg-path configs/latent_memory/openmm.yaml \
   --options "${OPTIONS[@]}"

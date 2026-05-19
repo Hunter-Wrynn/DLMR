@@ -2,14 +2,14 @@
 
 set -euo pipefail
 
-export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export LD_LIBRARY_PATH=/home/xiaoyicheng/miniconda3/envs/vilma/lib
+export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-REASONER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
-WEAVER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
-TRIGGER_MODEL="Qwen/Qwen2.5-VL-3B-Instruct"
+REASONER_MODEL="${REASONER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+WEAVER_MODEL="${WEAVER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+TRIGGER_MODEL="${TRIGGER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
 STAGE1_LATENTS_PATH="${STAGE1_LATENTS_PATH:-}"
+NUM_PROCESSES="${NUM_PROCESSES:-1}"
 
 DATASET_NAME="openmm"
 
@@ -28,9 +28,11 @@ if [[ -n "${STAGE1_LATENTS_PATH}" ]]; then
   OPTIONS+=(model.load_latents_path "${STAGE1_LATENTS_PATH}")
 fi
 
-python -m accelerate.commands.launch \
-  --config_file=configs/zero2.yaml \
-  --num_processes 8 \
-  main.py \
+LAUNCH_CMD=(python main.py)
+if [[ "${USE_ACCELERATE:-0}" == "1" || "${NUM_PROCESSES}" != "1" ]]; then
+  LAUNCH_CMD=(python -m accelerate.commands.launch --config_file=configs/zero2.yaml --num_processes "${NUM_PROCESSES}" main.py)
+fi
+
+"${LAUNCH_CMD[@]}" \
   --cfg-path configs/latent_memory/openmm.yaml \
   --options "${OPTIONS[@]}"

@@ -290,6 +290,12 @@ class LatentColdStartTrainer(Trainer):
             l_sep = torch.abs(F.cosine_similarity(z_v, z_r, dim=-1)).mean()
 
         loss = l_pos + (float(self.loss_cfg.neg_weight) * l_neg) + (float(self.loss_cfg.sep_weight) * l_sep)
+        # DDP/ZeRO requires the same trainable parameters to participate on every rank.
+        # Some batches may inject only one latent bank, so attach a zero-valued anchor
+        # for both banks to prevent distributed gradient synchronization hangs.
+        loss = loss + 0.0 * (
+            model.weaver.prompt_query_latents.sum() + model.weaver.inference_query_latents.sum()
+        )
         if return_outputs:
             return loss, {"loss": loss}
         return loss
@@ -326,4 +332,3 @@ class LatentColdStartTrainer(Trainer):
             self.args.save(out_dir)
         except Exception:
             pass
-

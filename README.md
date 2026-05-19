@@ -1,93 +1,86 @@
-# MemGen: Weaving Generative Latent Memory for Self-Evolving Agents
+# DLMR: Dual-Latent Memory Routing for Vision-Language Reasoning
 
-## 👋 Introduction
-This repo is the official implementation of [***MemGen: Weaving Generative Latent Memory for Self-Evolving Agents***](https://arxiv.org/pdf/2509.24704)
+This repository contains the code for **Dual-Latent Memory Routing (DLMR)**, a parameter-efficient memory augmentation method for long-horizon vision-language reasoning.
 
-Inspired by the human brain’s ability to dynamically integrate memory and reasoning, MemGen introduces a novel framework that empowers AI agents to evolve through experience—without relying on rigid parameter updates or external databases.
+DLMR keeps the backbone MLLM frozen and adds three lightweight components:
 
-Unlike traditional approaches, MemGen generates latent memory tokens directly within the model’s reasoning stream. It features:
-- A Memory Trigger that decides when to recall memory.
-- A Memory Weaver that synthesizes past experiences into compact, latent sequences—seamlessly enriching ongoing reasoning.
+- **Dual latent memories**: visual latents for reusable image evidence and reasoning latents for intermediate constraints.
+- **Memory injector**: a LoRA-augmented branch that contextualizes selected latents into memory tokens.
+- **Memory router**: a discrete policy that chooses the memory type and token budget during generation.
 
-![alt text](assets/memgen.png)
+The cleaned codebase is scoped to the ICML paper experiments: OpenMM/WeMath-style multimodal training, MathVista-style evaluation, visual forgetting analysis, and DLMR stage training.
 
-## 🌎 Setup
+## Setup
 
-Create and activate the MemGen environment:  
-Option 1: Install via `requirements.txt`
-```
-conda create -n memgen python=3.10
-conda activate memgen
+```bash
+conda create -n dlmr python=3.11
+conda activate dlmr
 pip install -r requirements.txt
 ```
 
-Option 2: Install via `memgen.yml`
-```
-conda env create -f memgen.yml
-conda activate memgen
-```
+Alternatively:
 
-## 🚀 Quick Start
-
-### 🔧 Installation: Set Up Search Environment
-Please follow the instructions in the [Search-R1](https://github.com/PeterGriffinJin/Search-R1?tab=readme-ov-file#retriever-environment-optional) to configure the retriever environment (optional).
-
----
-
-### ▶️ How to Run
-MemGen consists of **two modules**: *Weaver* and *Trigger*.  
-We follow a two-stage training approach, training each module separately.
-
-#### Weaver Model
-- **Train the Weaver model**
-    ```bash
-    bash weaver_train.sh
-    ```
-
-- **Evaluate the Weaver model**  
-    Before running, make sure to update `LOAD_MODEL_PATH` in `eval.sh` to point to the trained checkpoint: `<weaver_dir>`
-    ```bash
-    bash eval.sh
-    ```
-
-#### Trigger Model
-- **Train the Trigger model**
-    ```bash
-    bash trigger_train.sh
-    ```
-- **Evaluate the Trigger model**  
-    Before running, make sure to update `LOAD_MODEL_PATH` in `eval.sh` to point to the trained checkpoint: `<trigger_dir>`
-    ```bash
-    bash eval.sh
-    ```
-
-## 🕒 Plans
-
-The current repository supports the following features:
-- [x] Basic MemGen model implementation
-- [x] Single/Multi-turn SFT weaver training
-- [x] Trigger RL training
-
-Additional features are planned and will be introduced gradually as they are finalized for public release.
-
-- [ ] Single/Multi-turn GRPO weaver training
-- [ ] Integration with retrieval-based memory systems
-- [ ] Baseline suite
-
-We sincerely appreciate your patience, interest, and support as we continue to enhance the project and make components more efficient.
-
-
-## 🫡 Citation
-If you find this repository helpful, a citation to our paper would be greatly appreciated:
-```
-@article{zhang2025memgen,
-  title={MemGen: Weaving Generative Latent Memory for Self-Evolving Agents},
-  author={Zhang, Guibin and Fu, Muxin and Yan, Shuicheng},
-  journal={arXiv preprint arXiv:2509.24704},
-  year={2025}
-}
+```bash
+conda env create -f dlmr.yml
+conda activate dlmr
 ```
 
-## 🙏 Acknowledgement
-- We sincerely thank [Search-R1](https://github.com/PeterGriffinJin/Search-R1) for open-sourcing their search web environment.
-- We also extend our heartfelt thanks to [LAVIS](https://github.com/salesforce/LAVIS) for their code framework design.
+## Training
+
+The default local paths used by the configs are:
+
+- Models: `/root/storage/mahaoxuan.mhx/model`
+- Datasets: `/root/storage/mahaoxuan.mhx/dataset`
+- HuggingFace cache: `/root/storage/mahaoxuan.mhx/cache/huggingface`
+
+Run a minimal Stage 1 smoke test:
+
+```bash
+bash scripts/smoke_stage1.sh
+```
+
+Stage 1 pre-warms the visual and reasoning latent banks:
+
+```bash
+bash scripts/openmm_stage1_coldstart.sh
+```
+
+Stage 2 trains the memory injector with multimodal SFT:
+
+```bash
+STAGE1_LATENTS_PATH=/path/to/stage1/latents.safetensors \
+bash scripts/openmm_weaver_sft.sh
+```
+
+Stage 3 trains the router with GRPO:
+
+```bash
+LOAD_WEAVER_PATH=/path/to/stage2/run_or_weaver_checkpoint \
+bash scripts/openmm_trigger_train.sh
+```
+
+## Evaluation
+
+Evaluate on the MathVista mini configuration:
+
+```bash
+LOAD_MODEL_PATH=/path/to/dlmr/checkpoint \
+bash scripts/eval_mathvista_mini.sh
+```
+
+Run the Qwen2.5-VL visual forgetting diagnostic used for the paper figures:
+
+```bash
+bash scripts/run_visual_forgetting_qwen25vl7b_local.sh
+```
+
+## Repository Layout
+
+- `main.py`: training and evaluation entry point.
+- `memgen/model/`: DLMR model wrapper, latent injector, and router modules.
+- `memgen/trainer/`: Stage 1 latent cold-start, multimodal SFT, and router GRPO trainers.
+- `data/openmm/`, `data/mathvista/`: multimodal dataset builders for the paper experiments.
+- `configs/latent_memory/`: OpenMM training and MathVista evaluation configs.
+- `Paper/`, `Draw/`: paper source, diagnostics, and plotting artifacts.
+
+The old text-only datasets, retrieval/search utilities, dynamic multi-turn interaction code, and tool-use training paths have been removed to keep this repository focused on the DLMR paper workflow.
