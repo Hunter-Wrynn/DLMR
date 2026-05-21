@@ -168,27 +168,45 @@ class MemGenRunner:
     # ===== train weaver =====
     def _create_weaver_trainer(self):
 
-        if self.train_weaver_method != "sft":
-            raise ValueError("DLMR cleanup keeps multimodal injector SFT only; router GRPO remains supported.")
         if not getattr(self.model, "is_vlm", False):
             raise ValueError("DLMR injector training expects a vision-language backbone.")
 
-        image_root = self.config.get("dataset", {}).get("sft", {}).get("image_root")
+        dataset_cfg = self.config.get("dataset", {}) if isinstance(self.config, dict) else {}
+        image_root = (
+            (dataset_cfg.get("grpo") or {}).get("image_root")
+            if self.train_weaver_method == "grpo"
+            else (dataset_cfg.get("sft") or {}).get("image_root")
+        )
         if not image_root:
             raise ValueError("dataset.sft.image_root must be set for multimodal training.")
-        collator = QwenVLWeaverSFTCollator(
-            processor=self.processing_class,
-            image_root=Path(image_root),
-            max_length=self.weaver_sft_training_args.max_length
-        )
-        weaver_trainer = MultimodalSFTTrainer(
-            model=self.model,
-            args=self.weaver_sft_training_args,
-            train_dataset=self.weaver_train_dataset,
-            eval_dataset=self.weaver_valid_dataset,
-            processing_class=self.processing_class,
-            data_collator=collator,
-        )
+        if self.train_weaver_method == "sft":
+            collator = QwenVLWeaverSFTCollator(
+                processor=self.processing_class,
+                image_root=Path(image_root),
+                max_length=self.weaver_sft_training_args.max_length
+            )
+            weaver_trainer = MultimodalSFTTrainer(
+                model=self.model,
+                args=self.weaver_sft_training_args,
+                train_dataset=self.weaver_train_dataset,
+                eval_dataset=self.weaver_valid_dataset,
+                processing_class=self.processing_class,
+                data_collator=collator,
+            )
+        elif self.train_weaver_method == "grpo":
+            from memgen.trainer.weaver_grpo_trainer import WeaverGRPOTrainer
+
+            weaver_trainer = WeaverGRPOTrainer(
+                model=self.model,
+                processing_class=self.processing_class,
+                train_dataset=self.weaver_train_dataset,
+                eval_dataset=self.weaver_valid_dataset,
+                reward_funcs=[self.env_cls.compute_reward],
+                args=self.weaver_grpo_training_args,
+                image_root=image_root,
+            )
+        else:
+            raise ValueError("Unsupported weaver training method.")
 
         return weaver_trainer
 
@@ -422,8 +440,8 @@ class MemGenRunner:
 
         # --- parse weaver training args ---
         self.train_weaver_method = configs.get("train_weaver_method", "sft")
-        if self.train_weaver_method != "sft":
-            raise ValueError("Only multimodal SFT injector training is kept in the cleaned DLMR code.")
+        if self.train_weaver_method not in ["sft", "grpo"]:
+            raise ValueError("Unsupported weaver training method.")
         
         # parse weaver sft training args
         weaver_config = configs.get("weaver", dict())
@@ -433,6 +451,15 @@ class MemGenRunner:
                 weaver_sft_config[key] = "no"
         self.weaver_sft_training_args = SFTConfig(**weaver_sft_config)
         self.weaver_sft_training_args.output_dir = os.path.join(self.working_dir, "weaver")
+
+        weaver_grpo_config = dict(weaver_config.get("grpo", dict()) or {})
+        for key in ("eval_strategy", "save_strategy", "logging_strategy"):
+            if weaver_grpo_config.get(key) is False:
+                weaver_grpo_config[key] = "no"
+        weaver_grpo_config.setdefault("beta", 0.0)
+        weaver_grpo_config.setdefault("save_safetensors", False)
+        self.weaver_grpo_training_args = GRPOConfig(**weaver_grpo_config)
+        self.weaver_grpo_training_args.output_dir = os.path.join(self.working_dir, "weaver")
 
         # --- parse trigger training args ---
         trigger_config = configs.get("trigger", dict()) 

@@ -455,6 +455,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
                         prompt_mask,
                         generation_config=self.generation_config,
                         return_augmentation_mask=True,
+                        use_weaver_policy=bool(getattr(self, "use_weaver_policy_for_generation", False)),
                         **gen_kwargs,
                     )
                     # Compute prompt length and extract completion ids

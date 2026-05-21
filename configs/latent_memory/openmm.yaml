@@ -99,6 +99,39 @@ run:
       report_to:
         - tensorboard
 
+    grpo:
+      num_train_epochs: 1
+      per_device_train_batch_size: 4
+      per_device_eval_batch_size: 4
+      num_generations: 4
+      num_iterations: 1
+      gradient_accumulation_steps: 1
+      beta: 0.0
+      loss_type: bnpo
+
+      max_prompt_length: 1024
+      max_completion_length: 512
+      temperature: 1.0
+
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+      save_safetensors: False
+
+      remove_unused_columns: False
+      load_best_model_at_end: False
+      bf16: True
+      report_to:
+        - tensorboard
+
   trigger:
     grpo:
       num_train_epochs: 2

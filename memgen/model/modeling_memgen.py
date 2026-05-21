@@ -475,6 +475,188 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # assert shifted.sum() == current_latents_mask.sum()
         # assert valid_logits.shape[:2] == input_ids.shape
         return valid_logits, preserve_loss
+
+    def _sample_weaver_policy_actions(
+        self,
+        input_ids: torch.LongTensor,
+        sentence_augment_count: torch.LongTensor,
+    ) -> torch.LongTensor:
+        tokenizer = self.tokenizer
+        delimiters = self.delimiters
+        max_augment_num = self.config.max_inference_aug_num
+        device = input_ids.device
+        batch_size = input_ids.size(0)
+
+        actions = torch.full((batch_size,), -100, dtype=torch.long, device=device)
+        eligible = self._check_ends_with_delimiter(input_ids, tokenizer, delimiters).squeeze(1)
+        eligible = eligible & (sentence_augment_count < max_augment_num)
+        eligible_indices = eligible.nonzero(as_tuple=True)[0]
+        if eligible_indices.numel() == 0:
+            return actions
+
+        budgets = list(getattr(self, "trigger_action_budgets", None) or [])
+        if not budgets:
+            budgets = list(getattr(self.config, "inference_latents_budgets", None) or [])
+        if not budgets:
+            budgets = [4, 8, 16]
+        budgets = [int(x) for x in budgets]
+        source = getattr(self.config, "inference_latents_source", "inference")
+        visual_prob = float(getattr(self.config, "inference_latents_visual_prob", 0.5))
+        if source not in {"inference", "prompt", "alternate", "random"}:
+            raise ValueError(f"Unsupported inference_latents_source={source!r}")
+
+        for idx in eligible_indices.tolist():
+            if source == "inference":
+                is_visual = False
+            elif source == "prompt":
+                is_visual = True
+            elif source == "alternate":
+                is_visual = (int(sentence_augment_count[idx].item()) % 2 == 0)
+            else:
+                is_visual = (random.random() < visual_prob)
+
+            budget_idx = random.randrange(len(budgets))
+            actions[idx] = budget_idx if is_visual else len(budgets) + budget_idx
+
+        return actions
+
+    def compute_completion_logps_with_actions(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.LongTensor,
+        prompt_len: int,
+        augmentation_mask: torch.LongTensor,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        assert input_ids.shape == attention_mask.shape
+        assert input_ids.size(1) == prompt_len + augmentation_mask.size(1)
+
+        reasoner = self.reasoner
+        weaver = self.weaver
+        device = self.device
+        embeds_dtype = reasoner.get_input_embeddings().weight.dtype
+        input_ids = input_ids.to(device)
+        attention_mask = attention_mask.to(device)
+        augmentation_mask = augmentation_mask.to(device)
+        if self.is_vlm and pixel_values is not None:
+            pixel_values = pixel_values.to(device)
+        if self.is_vlm and image_grid_thw is not None:
+            image_grid_thw = image_grid_thw.to(device)
+
+        inputs_embeds = self._build_inputs_embeds(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+        )
+        base_position_ids = self._build_position_ids(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            image_grid_thw=image_grid_thw,
+        )
+        budgets = list(getattr(self, "trigger_action_budgets", None) or [4, 8, 16])
+        budgets = [int(x) for x in budgets]
+        completion_len = augmentation_mask.size(1)
+        per_sample_logps = []
+
+        tokenizer = getattr(self.processing_class, "tokenizer", self.tokenizer)
+        assist_ids = tokenizer.encode("<|im_start|>assistant", add_special_tokens=False)
+
+        for b in range(input_ids.size(0)):
+            sample_ids = input_ids[b : b + 1]
+            sample_attention = attention_mask[b : b + 1]
+            sample_embeds = inputs_embeds[b : b + 1]
+            if base_position_ids.dim() == 3:
+                sample_pos = base_position_ids[:, b : b + 1, :]
+            else:
+                sample_pos = base_position_ids[b : b + 1]
+
+            prompt_embeds = sample_embeds[:, :prompt_len]
+            prompt_attention = sample_attention[:, :prompt_len]
+            prompt_pos = sample_pos[..., :prompt_len]
+
+            insert_idx = prompt_len
+            if assist_ids:
+                seq = sample_ids[0, :prompt_len].tolist()
+                last = -1
+                for j in range(len(seq) - len(assist_ids) + 1):
+                    if seq[j : j + len(assist_ids)] == assist_ids:
+                        last = j
+                if last != -1:
+                    insert_idx = last
+
+            pre_embeds = prompt_embeds[:, :insert_idx]
+            post_embeds = prompt_embeds[:, insert_idx:]
+            pre_attention = prompt_attention[:, :insert_idx]
+            post_attention = prompt_attention[:, insert_idx:]
+            if prompt_pos.dim() == 3:
+                pre_pos = prompt_pos[:, :, :insert_idx]
+                post_pos = prompt_pos[:, :, insert_idx:]
+            else:
+                pre_pos = prompt_pos[:, :insert_idx]
+                post_pos = prompt_pos[:, insert_idx:]
+
+            weaver_inputs = self.reasoner_to_weaver(pre_embeds)
+            weaver_hidden, latent_attention, _ = weaver.augment_prompt(
+                weaver_inputs, pre_attention, pre_pos
+            )
+            latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+            latent_pos = self._extend_position_ids(pre_pos, latent_embeds.size(1))
+            if post_pos.numel() > 0:
+                post_pos = post_pos + latent_embeds.size(1)
+
+            current_embeds = torch.cat([pre_embeds, latent_embeds, post_embeds], dim=1).to(dtype=embeds_dtype)
+            current_attention = torch.cat([pre_attention, latent_attention, post_attention], dim=1)
+            current_pos = torch.cat([pre_pos, latent_pos, post_pos], dim=-1)
+
+            logit_indices = []
+            for j in range(completion_len):
+                action_id = int(augmentation_mask[b, j].item())
+                if action_id != -100 and bool(sample_attention[0, prompt_len + j].item()):
+                    budget_idx = action_id % len(budgets)
+                    token_num = int(budgets[budget_idx])
+                    is_visual = action_id < len(budgets)
+
+                    weaver_inputs = self.reasoner_to_weaver(current_embeds)
+                    if is_visual:
+                        k = min(token_num, weaver.prompt_latents_num)
+                        weaver_hidden, latent_attention, _ = weaver.augment_prompt_k(
+                            weaver_inputs, current_attention, current_pos, k
+                        )
+                    else:
+                        k = min(token_num, weaver.inference_latents_num)
+                        weaver_hidden, latent_attention, _ = weaver.augment_inference_k(
+                            weaver_inputs, current_attention, current_pos, k
+                        )
+                    latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+                    latent_pos = self._extend_position_ids(current_pos, latent_embeds.size(1))
+                    current_embeds = torch.cat([current_embeds, latent_embeds], dim=1)
+                    current_attention = torch.cat([current_attention, latent_attention], dim=1)
+                    current_pos = torch.cat([current_pos, latent_pos], dim=-1)
+
+                logit_indices.append(current_embeds.size(1) - 1)
+
+                token_embeds = sample_embeds[:, prompt_len + j : prompt_len + j + 1]
+                token_attention = sample_attention[:, prompt_len + j : prompt_len + j + 1]
+                token_pos = self._extend_position_ids(current_pos, 1)
+                current_embeds = torch.cat([current_embeds, token_embeds], dim=1)
+                current_attention = torch.cat([current_attention, token_attention], dim=1)
+                current_pos = torch.cat([current_pos, token_pos], dim=-1)
+
+            outputs = reasoner(
+                inputs_embeds=current_embeds,
+                attention_mask=current_attention,
+                position_ids=current_pos,
+                output_hidden_states=False,
+                use_cache=False,
+            )
+            logits = outputs.logits[:, logit_indices, :]
+            target_ids = sample_ids[:, prompt_len : prompt_len + completion_len]
+            logps = F.log_softmax(logits, dim=-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+            per_sample_logps.append(logps)
+
+        return torch.cat(per_sample_logps, dim=0)
     
     def _instructional_forward(
         self, 
@@ -571,6 +753,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         attention_mask: torch.Tensor,
         generation_config: GenerationConfig = None, 
         return_augmentation_mask: bool = False,
+        use_weaver_policy: bool = False,
         **kwargs
     ) -> Union[torch.LongTensor, tuple[torch.LongTensor, torch.LongTensor]]: 
         
@@ -703,6 +886,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             else:
                 if (sentence_augment_count >= max_augment_num).all():
                     augment_decision = torch.full((B,), fill_value=invalid_token_id, dtype=torch.long, device=device)
+                elif use_weaver_policy:
+                    augment_decision = self._sample_weaver_policy_actions(
+                        current_input_ids,
+                        sentence_augment_count=sentence_augment_count,
+                    )
                 else:
                     augment_decision = self._should_augment(
                         current_input_ids, 
