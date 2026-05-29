@@ -35,9 +35,9 @@ class LatentColdStartTrainer(Trainer):
     Stage 1: Latent Memory Cold-Start (recommended version).
 
     - Freeze base model and LoRA (handled by runner).
-    - Train ONLY weaver latents:
-        - model.weaver.prompt_query_latents   (visual branch)
-        - model.weaver.inference_query_latents (reasoning branch)
+    - Train ONLY injector latents:
+        - model.injector.visual_query_latents   (visual branch)
+        - model.injector.reasoning_query_latents (reasoning branch)
 
     Implementation details:
     - Teacher: run frozen reasoner w/o latents; pool image/text tokens -> t_v/t_r
@@ -95,7 +95,7 @@ class LatentColdStartTrainer(Trainer):
         image_token_mask = image_token_mask & attention_mask.bool()
         return image_token_mask
 
-    def _choose_inference_branch(self, idx: int) -> str:
+    def _choose_reasoning_branch(self, idx: int) -> str:
         if self.augment_cfg.mode == "alternate":
             return "visual" if (idx % 2 == 0) else "reasoning"
         if self.augment_cfg.mode == "random":
@@ -122,7 +122,7 @@ class LatentColdStartTrainer(Trainer):
             raise ValueError("Stage1 currently expects per_device_train_batch_size=1 for stable delimiter injection.")
 
         delimiters = getattr(model, "delimiters", [",", ".", "\n"])
-        max_num = int(getattr(model.config, "max_inference_aug_num", 5))
+        max_num = int(getattr(model.config, "max_reasoning_aug_num", 5))
         augmentation_indices = model._select_augment_points_after_delimiter(
             input_ids=input_ids,
             labels=labels,
@@ -131,9 +131,9 @@ class LatentColdStartTrainer(Trainer):
             max_num=max_num,
         )
 
-        # Latents are stored in weaver space; map to reasoner embedding space for teacher/student alignment.
-        visual_bank = model.weaver_to_reasoner(model.weaver.prompt_query_latents)
-        reasoning_bank = model.weaver_to_reasoner(model.weaver.inference_query_latents)
+        # Latents are stored in injector space; map to reasoner embedding space for teacher/student alignment.
+        visual_bank = model.injector_to_reasoner(model.injector.visual_query_latents)
+        reasoning_bank = model.injector_to_reasoner(model.injector.reasoning_query_latents)
 
         device = inputs_embeds.device
         dtype = inputs_embeds.dtype
@@ -146,7 +146,7 @@ class LatentColdStartTrainer(Trainer):
         cur_visual_mask = torch.empty((1, 0), device=device, dtype=torch.bool)
         cur_reasoning_mask = torch.empty((1, 0), device=device, dtype=torch.bool)
 
-        inference_inject_count = 0
+        reasoning_inject_count = 0
         for aug_point_idx in augmentation_indices:
             seg_embeds = inputs_embeds[:, current_start_idx:aug_point_idx]
             seg_attn = attention_mask[:, current_start_idx:aug_point_idx]
@@ -166,8 +166,8 @@ class LatentColdStartTrainer(Trainer):
                 latents = visual_bank
                 k = latents.size(0)
             else:
-                inject_type = self._choose_inference_branch(inference_inject_count)
-                inference_inject_count += 1
+                inject_type = self._choose_reasoning_branch(reasoning_inject_count)
+                reasoning_inject_count += 1
                 latents = visual_bank if inject_type == "visual" else reasoning_bank
                 k = self._choose_budget(latents.size(0))
                 latents = latents[:k]
@@ -294,7 +294,7 @@ class LatentColdStartTrainer(Trainer):
         # Some batches may inject only one latent bank, so attach a zero-valued anchor
         # for both banks to prevent distributed gradient synchronization hangs.
         loss = loss + 0.0 * (
-            model.weaver.prompt_query_latents.sum() + model.weaver.inference_query_latents.sum()
+            model.injector.visual_query_latents.sum() + model.injector.reasoning_query_latents.sum()
         )
         if return_outputs:
             return loss, {"loss": loss}
@@ -306,14 +306,14 @@ class LatentColdStartTrainer(Trainer):
 
         model = self.model
         tensors = {
-            "weaver.prompt_query_latents": model.weaver.prompt_query_latents.detach().cpu(),
-            "weaver.inference_query_latents": model.weaver.inference_query_latents.detach().cpu(),
+            "injector.visual_query_latents": model.injector.visual_query_latents.detach().cpu(),
+            "injector.reasoning_query_latents": model.injector.reasoning_query_latents.detach().cpu(),
         }
         save_file(tensors, str(out_dir / "latents.safetensors"))
 
         meta = {
-            "prompt_latents_len": int(model.weaver.prompt_latents_num),
-            "inference_latents_len": int(model.weaver.inference_latents_num),
+            "visual_latents_len": int(model.injector.visual_latents_num),
+            "reasoning_latents_len": int(model.injector.reasoning_latents_num),
             "hidden_size": int(model.config.hidden_size),
             "loss_cfg": {
                 "neg_weight": self.loss_cfg.neg_weight,

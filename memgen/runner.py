@@ -24,7 +24,7 @@ from interactions.base_interaction import (
 from interactions.singleturn_interaction import SingleTurnInteractionManager
 
 from memgen.model.modeling_memgen import MemGenModel
-from memgen.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLWeaverSFTCollator
+from memgen.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLInjectorSFTCollator
 from memgen.trainer.latent_cold_start import LatentColdStartTrainer
 from memgen.utils import (
     StaticEvalRecorder,
@@ -59,14 +59,14 @@ class MemGenRunner:
         self.env = self.env_cls(config.get("dataset"))
 
         # partition datasets
-        self.weaver_train_dataset, self.trigger_train_dataset = self._parse_train_dataset(self.dataset_dict["train"])
-        self.weaver_valid_dataset, self.trigger_valid_dataset = self._parse_valid_dataset(self.dataset_dict["valid"])
+        self.injector_train_dataset, self.router_train_dataset = self._parse_train_dataset(self.dataset_dict["train"])
+        self.injector_valid_dataset, self.router_valid_dataset = self._parse_valid_dataset(self.dataset_dict["valid"])
         self.test_dataset = self.dataset_dict["test"]
         
-        self.weaver_train_dataset = self._filter_dataset(self.weaver_train_dataset)
-        self.trigger_train_dataset = self._filter_dataset(self.trigger_train_dataset)
-        self.weaver_valid_dataset = self._filter_dataset(self.weaver_valid_dataset)
-        self.trigger_valid_dataset = self._filter_dataset(self.trigger_valid_dataset)
+        self.injector_train_dataset = self._filter_dataset(self.injector_train_dataset)
+        self.router_train_dataset = self._filter_dataset(self.router_train_dataset)
+        self.injector_valid_dataset = self._filter_dataset(self.injector_valid_dataset)
+        self.router_valid_dataset = self._filter_dataset(self.router_valid_dataset)
         
         # initialize generation manager
         if self.env_cls.ENV_CARD != "STATIC":
@@ -79,14 +79,14 @@ class MemGenRunner:
     
     def _parse_train_dataset(self, train_dataset: Dataset) -> tuple[Dataset, Dataset]:
         
-        trigger_trainset_size = 0 if len(train_dataset) == 0 else max(len(train_dataset) // 2, 1)
-        rand_indices = random.sample(range(len(train_dataset)), trigger_trainset_size)
+        router_trainset_size = 0 if len(train_dataset) == 0 else max(len(train_dataset) // 2, 1)
+        rand_indices = random.sample(range(len(train_dataset)), router_trainset_size)
         return train_dataset, train_dataset.select(rand_indices)
     
     def _parse_valid_dataset(self, valid_dataset: Dataset) -> tuple[Dataset, Dataset]:
 
-        trigger_validset_size = 0 if len(valid_dataset) == 0 else max(len(valid_dataset) // 2, 1)
-        rand_indices = random.sample(range(len(valid_dataset)), trigger_validset_size)
+        router_validset_size = 0 if len(valid_dataset) == 0 else max(len(valid_dataset) // 2, 1)
+        rand_indices = random.sample(range(len(valid_dataset)), router_validset_size)
         return valid_dataset, valid_dataset.select(rand_indices)
 
     def _filter_dataset(self, dataset: Dataset) -> Dataset:
@@ -96,10 +96,10 @@ class MemGenRunner:
         max_len = 1024
         if self.train_stage1:
             max_len = self.stage1_max_length
-        elif self.train_weaver and self.train_weaver_method == "sft":
-            max_len = self.weaver_sft_training_args.max_length
-        elif self.train_trigger and self.train_trigger_method == "grpo":
-            max_len = self.trigger_grpo_training_args.max_prompt_length
+        elif self.train_injector and self.train_injector_method == "sft":
+            max_len = self.injector_sft_training_args.max_length
+        elif self.train_router and self.train_router_method == "grpo":
+            max_len = self.router_grpo_training_args.max_prompt_length
         elif self.interaction_config is not None:
             max_len = self.interaction_config.max_start_length
         else:
@@ -127,7 +127,7 @@ class MemGenRunner:
         image_root = self.config.get("dataset", {}).get("sft", {}).get("image_root")
         if not image_root:
             raise ValueError("dataset.sft.image_root must be set for multimodal stage1 training.")
-        collator = QwenVLWeaverSFTCollator(
+        collator = QwenVLInjectorSFTCollator(
             processor=self.processing_class,
             image_root=Path(image_root),
             max_length=self.stage1_max_length,
@@ -136,8 +136,8 @@ class MemGenRunner:
         trainer = LatentColdStartTrainer(
             model=self.model,
             args=self.stage1_training_args,
-            train_dataset=self.weaver_train_dataset,
-            eval_dataset=self.weaver_valid_dataset,
+            train_dataset=self.injector_train_dataset,
+            eval_dataset=self.injector_valid_dataset,
             processing_class=self.processing_class,
             data_collator=collator,
             loss_cfg=self.stage1_loss_cfg,
@@ -146,13 +146,13 @@ class MemGenRunner:
 
     def _open_latents_only(self):
         # Freeze everything first.
-        self.model.fix_component("weaver")
-        self.model.fix_component("trigger")
+        self.model.fix_component("injector")
+        self.model.fix_component("router")
         for p in self.model.parameters():
             p.requires_grad = False
         # Open only the latent parameters.
-        self.model.weaver.prompt_query_latents.requires_grad = True
-        self.model.weaver.inference_query_latents.requires_grad = True
+        self.model.injector.visual_query_latents.requires_grad = True
+        self.model.injector.reasoning_query_latents.requires_grad = True
 
     def _train_stage1(self):
         self._open_latents_only()
@@ -165,8 +165,8 @@ class MemGenRunner:
         output_dir = stage1_trainer.args.output_dir
         remove_trainer_checkpoints(output_dir)
     
-    # ===== train weaver =====
-    def _create_weaver_trainer(self):
+    # ===== train injector =====
+    def _create_injector_trainer(self):
 
         if not getattr(self.model, "is_vlm", False):
             raise ValueError("DLMR injector training expects a vision-language backbone.")
@@ -174,64 +174,64 @@ class MemGenRunner:
         dataset_cfg = self.config.get("dataset", {}) if isinstance(self.config, dict) else {}
         image_root = (
             (dataset_cfg.get("grpo") or {}).get("image_root")
-            if self.train_weaver_method == "grpo"
+            if self.train_injector_method == "grpo"
             else (dataset_cfg.get("sft") or {}).get("image_root")
         )
         if not image_root:
             raise ValueError("dataset.sft.image_root must be set for multimodal training.")
-        if self.train_weaver_method == "sft":
-            collator = QwenVLWeaverSFTCollator(
+        if self.train_injector_method == "sft":
+            collator = QwenVLInjectorSFTCollator(
                 processor=self.processing_class,
                 image_root=Path(image_root),
-                max_length=self.weaver_sft_training_args.max_length
+                max_length=self.injector_sft_training_args.max_length
             )
-            weaver_trainer = MultimodalSFTTrainer(
+            injector_trainer = MultimodalSFTTrainer(
                 model=self.model,
-                args=self.weaver_sft_training_args,
-                train_dataset=self.weaver_train_dataset,
-                eval_dataset=self.weaver_valid_dataset,
+                args=self.injector_sft_training_args,
+                train_dataset=self.injector_train_dataset,
+                eval_dataset=self.injector_valid_dataset,
                 processing_class=self.processing_class,
                 data_collator=collator,
             )
-        elif self.train_weaver_method == "grpo":
-            from memgen.trainer.weaver_grpo_trainer import WeaverGRPOTrainer
+        elif self.train_injector_method == "grpo":
+            from memgen.trainer.injector_grpo_trainer import InjectorGRPOTrainer
 
-            weaver_trainer = WeaverGRPOTrainer(
+            injector_trainer = InjectorGRPOTrainer(
                 model=self.model,
                 processing_class=self.processing_class,
-                train_dataset=self.weaver_train_dataset,
-                eval_dataset=self.weaver_valid_dataset,
+                train_dataset=self.injector_train_dataset,
+                eval_dataset=self.injector_valid_dataset,
                 reward_funcs=[self.env_cls.compute_reward],
-                args=self.weaver_grpo_training_args,
+                args=self.injector_grpo_training_args,
                 image_root=image_root,
             )
         else:
-            raise ValueError("Unsupported weaver training method.")
+            raise ValueError("Unsupported injector training method.")
 
-        return weaver_trainer
+        return injector_trainer
 
-    def _train_weaver(self):
+    def _train_injector(self):
 
-        # fix trigger parameters
-        self.model.fix_component("trigger")
-        self.model.open_component("weaver")
+        # fix router parameters
+        self.model.fix_component("router")
+        self.model.open_component("injector")
         log_trainable_params(self.model)
 
-        # train weaver
-        weaver_trainer = self._create_weaver_trainer()
-        weaver_trainer.train()
-        weaver_trainer.save_model()   # save the best model
+        # train injector
+        injector_trainer = self._create_injector_trainer()
+        injector_trainer.train()
+        injector_trainer.save_model()   # save the best model
         
-        # remove checkpoints and save weaver
-        output_dir = weaver_trainer.args.output_dir
+        # remove checkpoints and save injector
+        output_dir = injector_trainer.args.output_dir
         remove_trainer_checkpoints(output_dir)
     
     
-    # ===== train trigger =====
-    def _create_trigger_trainer(self):
+    # ===== train router =====
+    def _create_router_trainer(self):
         
-        if self.train_trigger_method == "grpo":
-            from memgen.trainer.trigger_grpo_trainer import TriggerGRPOTrainer
+        if self.train_router_method == "grpo":
+            from memgen.trainer.router_grpo_trainer import RouterGRPOTrainer
 
             image_root = None
             if getattr(self.model, "is_vlm", False):
@@ -242,58 +242,58 @@ class MemGenRunner:
                 )
                 if not image_root:
                     raise ValueError(
-                        "dataset.grpo.image_root (or dataset.sft.image_root) must be set for multimodal trigger training."
+                        "dataset.grpo.image_root (or dataset.sft.image_root) must be set for multimodal router training."
                     )
-            trigger_trainer = TriggerGRPOTrainer(
+            router_trainer = RouterGRPOTrainer(
                 model=self.model, 
                 processing_class=self.processing_class, 
-                train_dataset=self.trigger_train_dataset, 
-                eval_dataset=self.trigger_valid_dataset, 
+                train_dataset=self.router_train_dataset, 
+                eval_dataset=self.router_valid_dataset, 
                 reward_funcs=[self.env_cls.compute_reward],
-                args=self.trigger_grpo_training_args,
+                args=self.router_grpo_training_args,
                 image_root=image_root,
             )
         else:
-            raise ValueError("Unsupported trigger training method.")
+            raise ValueError("Unsupported router training method.")
 
-        return trigger_trainer
+        return router_trainer
     
-    def _train_trigger(self):
+    def _train_router(self):
 
-        # fix weaver parameters
-        self.model.fix_component("weaver")
-        self.model.open_component("trigger")
+        # fix injector parameters
+        self.model.fix_component("injector")
+        self.model.open_component("router")
         log_trainable_params(self.model)
 
-        # train trigger
-        trigger_trainer = self._create_trigger_trainer()
-        trigger_trainer.train()
-        trigger_trainer.save_model()     # save the best model
+        # train router
+        router_trainer = self._create_router_trainer()
+        router_trainer.train()
+        router_trainer.save_model()     # save the best model
 
-        # remove checkpoints and save weaver
-        output_dir = trigger_trainer.args.output_dir
+        # remove checkpoints and save injector
+        output_dir = router_trainer.args.output_dir
         remove_trainer_checkpoints(output_dir)
 
     
-    # ===== train weaver/trigger =====
+    # ===== train injector/router =====
     def train(self):
         # stage 1 (optional)
         if self.train_stage1:
             self._train_stage1()
 
-        # train weaver
-        if self.train_weaver:
-            self._train_weaver()
+        # train injector
+        if self.train_injector:
+            self._train_injector()
             
-        # train trigger
-        if self.train_trigger:
-            self._train_trigger()
+        # train router
+        if self.train_router:
+            self._train_router()
     
     # ===== evaluate =====
     def evaluate(self):
         self.model = self.model.to(torch.bfloat16)
-        self.model.fix_component("weaver")
-        self.model.fix_component("trigger")
+        self.model.fix_component("injector")
+        self.model.fix_component("router")
 
         if self.env.ENV_CARD != "STATIC":
             raise ValueError("DLMR only supports static multimodal evaluation.")
@@ -415,8 +415,8 @@ class MemGenRunner:
 
     def _parse_configs(self, configs):
         self.train_stage1 = configs.get("train_stage1", False)
-        self.train_weaver = configs.get("train_weaver", True)
-        self.train_trigger = configs.get("train_trigger", False)
+        self.train_injector = configs.get("train_injector", True)
+        self.train_router = configs.get("train_router", False)
 
         # --- parse stage1 training args ---
         stage1_cfg = configs.get("stage1", {}) or {}
@@ -432,50 +432,50 @@ class MemGenRunner:
         self.stage1_training_args.output_dir = os.path.join(self.working_dir, "stage1")
         # Stage1 loss needs multimodal tensors even if not in model.forward signature.
         self.stage1_training_args.remove_unused_columns = False
-        # Collator truncation length. If unset, fall back to weaver SFT max_length.
+        # Collator truncation length. If unset, fall back to injector SFT max_length.
         self.stage1_max_length = stage1_max_length
         if self.stage1_max_length is None:
             # Sensible default (matches openmm.yaml).
             self.stage1_max_length = 2048
 
-        # --- parse weaver training args ---
-        self.train_weaver_method = configs.get("train_weaver_method", "sft")
-        if self.train_weaver_method not in ["sft", "grpo"]:
-            raise ValueError("Unsupported weaver training method.")
+        # --- parse injector training args ---
+        self.train_injector_method = configs.get("train_injector_method", "sft")
+        if self.train_injector_method not in ["sft", "grpo"]:
+            raise ValueError("Unsupported injector training method.")
         
-        # parse weaver sft training args
-        weaver_config = configs.get("weaver", dict())
-        weaver_sft_config = dict(weaver_config.get("sft", dict()) or {})
+        # parse injector sft training args
+        injector_config = configs.get("injector", dict())
+        injector_sft_config = dict(injector_config.get("sft", dict()) or {})
         for key in ("eval_strategy", "save_strategy", "logging_strategy"):
-            if weaver_sft_config.get(key) is False:
-                weaver_sft_config[key] = "no"
-        self.weaver_sft_training_args = SFTConfig(**weaver_sft_config)
-        self.weaver_sft_training_args.output_dir = os.path.join(self.working_dir, "weaver")
+            if injector_sft_config.get(key) is False:
+                injector_sft_config[key] = "no"
+        self.injector_sft_training_args = SFTConfig(**injector_sft_config)
+        self.injector_sft_training_args.output_dir = os.path.join(self.working_dir, "injector")
 
-        weaver_grpo_config = dict(weaver_config.get("grpo", dict()) or {})
+        injector_grpo_config = dict(injector_config.get("grpo", dict()) or {})
         for key in ("eval_strategy", "save_strategy", "logging_strategy"):
-            if weaver_grpo_config.get(key) is False:
-                weaver_grpo_config[key] = "no"
-        weaver_grpo_config.setdefault("beta", 0.0)
-        weaver_grpo_config.setdefault("save_safetensors", False)
-        self.weaver_grpo_training_args = GRPOConfig(**weaver_grpo_config)
-        self.weaver_grpo_training_args.output_dir = os.path.join(self.working_dir, "weaver")
+            if injector_grpo_config.get(key) is False:
+                injector_grpo_config[key] = "no"
+        injector_grpo_config.setdefault("beta", 0.0)
+        injector_grpo_config.setdefault("save_safetensors", False)
+        self.injector_grpo_training_args = GRPOConfig(**injector_grpo_config)
+        self.injector_grpo_training_args.output_dir = os.path.join(self.working_dir, "injector")
 
-        # --- parse trigger training args ---
-        trigger_config = configs.get("trigger", dict()) 
-        self.train_trigger_method = configs.get("train_trigger_method", "grpo")
-        if self.train_trigger_method not in ["grpo"]:
-            raise ValueError("Unsupported trigger training method.")
+        # --- parse router training args ---
+        router_config = configs.get("router", dict()) 
+        self.train_router_method = configs.get("train_router_method", "grpo")
+        if self.train_router_method not in ["grpo"]:
+            raise ValueError("Unsupported router training method.")
         
-        trigger_grpo_config = dict(trigger_config.get("grpo", dict()) or {})
+        router_grpo_config = dict(router_config.get("grpo", dict()) or {})
         for key in ("eval_strategy", "save_strategy", "logging_strategy"):
-            if trigger_grpo_config.get(key) is False:
-                trigger_grpo_config[key] = "no"
-        efficiency_reward_weight = float(trigger_grpo_config.pop("efficiency_reward_weight", 1.0))
-        trigger_grpo_config.setdefault("save_safetensors", False)
-        self.trigger_grpo_training_args = GRPOConfig(**trigger_grpo_config)
-        self.trigger_grpo_training_args.output_dir = os.path.join(self.working_dir, "trigger")
-        self.trigger_grpo_training_args.efficiency_reward_weight = efficiency_reward_weight
+            if router_grpo_config.get(key) is False:
+                router_grpo_config[key] = "no"
+        efficiency_reward_weight = float(router_grpo_config.pop("efficiency_reward_weight", 1.0))
+        router_grpo_config.setdefault("save_safetensors", False)
+        self.router_grpo_training_args = GRPOConfig(**router_grpo_config)
+        self.router_grpo_training_args.output_dir = os.path.join(self.working_dir, "router")
+        self.router_grpo_training_args.efficiency_reward_weight = efficiency_reward_weight
 
         # --- parse interaction args ---
         interaction_configs = configs.get("interaction", {})

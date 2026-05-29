@@ -61,36 +61,36 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="stage1_effect_") as tmp_dir:
         runner = MemGenRunner(model=model, data_builder=data_builder, config=config, working_dir=tmp_dir)
         if args.max_eval_samples > 0:
-            n = min(args.max_eval_samples, len(runner.weaver_valid_dataset))
-            runner.weaver_valid_dataset = runner.weaver_valid_dataset.select(range(n))
-        eval_sample_count = len(runner.weaver_valid_dataset)
+            n = min(args.max_eval_samples, len(runner.injector_valid_dataset))
+            runner.injector_valid_dataset = runner.injector_valid_dataset.select(range(n))
+        eval_sample_count = len(runner.injector_valid_dataset)
 
         trainer = runner._create_stage1_trainer()
         trainer.args.report_to = []
 
-        initial_prompt = model.weaver.prompt_query_latents.detach().float().cpu().clone()
-        initial_infer = model.weaver.inference_query_latents.detach().float().cpu().clone()
+        initial_visual = model.injector.visual_query_latents.detach().float().cpu().clone()
+        initial_reasoning = model.injector.reasoning_query_latents.detach().float().cpu().clone()
 
         set_seed(args.eval_seed)
         init_metrics = trainer.evaluate(metric_key_prefix="init")
 
         state = load_state_dict_from_safetensor(args.latents_path)
         with torch.no_grad():
-            model.weaver.prompt_query_latents.copy_(
-                state["weaver.prompt_query_latents"].to(
-                    device=model.weaver.prompt_query_latents.device,
-                    dtype=model.weaver.prompt_query_latents.dtype,
+            model.injector.visual_query_latents.copy_(
+                state["injector.visual_query_latents"].to(
+                    device=model.injector.visual_query_latents.device,
+                    dtype=model.injector.visual_query_latents.dtype,
                 )
             )
-            model.weaver.inference_query_latents.copy_(
-                state["weaver.inference_query_latents"].to(
-                    device=model.weaver.inference_query_latents.device,
-                    dtype=model.weaver.inference_query_latents.dtype,
+            model.injector.reasoning_query_latents.copy_(
+                state["injector.reasoning_query_latents"].to(
+                    device=model.injector.reasoning_query_latents.device,
+                    dtype=model.injector.reasoning_query_latents.dtype,
                 )
             )
 
-        trained_prompt = model.weaver.prompt_query_latents.detach().float().cpu()
-        trained_infer = model.weaver.inference_query_latents.detach().float().cpu()
+        trained_visual = model.injector.visual_query_latents.detach().float().cpu()
+        trained_reasoning = model.injector.reasoning_query_latents.detach().float().cpu()
 
         set_seed(args.eval_seed)
         trained_metrics = trainer.evaluate(metric_key_prefix="trained")
@@ -108,10 +108,10 @@ def main() -> None:
         "init_metrics": init_metrics,
         "trained_metrics": trained_metrics,
         "latent_delta": {
-            "prompt_l2": float((trained_prompt - initial_prompt).norm().item()),
-            "inference_l2": float((trained_infer - initial_infer).norm().item()),
-            "prompt_mean_abs": float((trained_prompt - initial_prompt).abs().mean().item()),
-            "inference_mean_abs": float((trained_infer - initial_infer).abs().mean().item()),
+            "visual_l2": float((trained_visual - initial_visual).norm().item()),
+            "reasoning_l2": float((trained_reasoning - initial_reasoning).norm().item()),
+            "visual_mean_abs": float((trained_visual - initial_visual).abs().mean().item()),
+            "reasoning_mean_abs": float((trained_reasoning - initial_reasoning).abs().mean().item()),
         },
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))

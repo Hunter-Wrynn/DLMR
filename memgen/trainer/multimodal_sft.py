@@ -11,7 +11,7 @@ from trl import SFTTrainer
 
 
 @dataclass
-class QwenVLWeaverSFTCollator:
+class QwenVLInjectorSFTCollator:
     processor: ProcessorMixin
     image_root: Path
     max_length: int | None = None

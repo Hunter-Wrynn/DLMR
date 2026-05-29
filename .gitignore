@@ -9,3 +9,5 @@ __pycache__/
 /results
 /trainer_output
 checkpoints/
+/Paper
+/Camera_ready

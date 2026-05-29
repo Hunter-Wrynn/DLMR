@@ -17,9 +17,9 @@ fi
   --cfg-path configs/latent_memory/openmm_stage1.yaml \
   --options \
   model.model_name ${MODEL} \
-  model.weaver.model_name ${MODEL} \
-  model.trigger.model_name ${MODEL} \
+  model.injector.model_name ${MODEL} \
+  model.router.model_name ${MODEL} \
   run.mode train \
   run.train_stage1 True \
-  run.train_weaver False \
-  run.train_trigger False
+  run.train_injector False \
+  run.train_router False

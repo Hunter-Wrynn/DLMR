@@ -19,8 +19,8 @@ from memgen.model.modeling_utils import (
     MemGenLoraSwitchMixin,
     MemGenGenerationMixin,
 )
-from memgen.model.trigger import MemGenTrigger
-from memgen.model.weaver import MemGenWeaver
+from memgen.model.router import MemGenRouter
+from memgen.model.injector import MemGenInjector
 from memgen.utils import (
     fix_model_parameters,
     load_state_dict_from_safetensor,
@@ -35,37 +35,37 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         config: MemGenConfig, 
         base_processing_class,
         base_model: PreTrainedModel, 
-        weaver_model: Optional[PreTrainedModel] = None,
-        trigger_model: Optional[PreTrainedModel] = None,
+        injector_model: Optional[PreTrainedModel] = None,
+        router_model: Optional[PreTrainedModel] = None,
     ):   
         super().__init__(config)
         
         self.config = config
         
-        if weaver_model is None:
-            weaver_model = base_model
-        if trigger_model is None:
-            trigger_model = base_model
+        if injector_model is None:
+            injector_model = base_model
+        if router_model is None:
+            router_model = base_model
 
         fix_model_parameters(base_model)  
-        fix_model_parameters(weaver_model)
-        fix_model_parameters(trigger_model)
+        fix_model_parameters(injector_model)
+        fix_model_parameters(router_model)
 
-        weaver_model, trigger_model = self._insert_lora_adapters(
-            weaver_model, config.weaver_lora_config, trigger_model, config.trigger_lora_config,
+        injector_model, router_model = self._insert_lora_adapters(
+            injector_model, config.injector_lora_config, router_model, config.router_lora_config,
         )
-        self.weaver = MemGenWeaver(
-            weaver_model, config.prompt_latents_len, config.inference_latents_len, 
+        self.injector = MemGenInjector(
+            injector_model, config.visual_latents_len, config.reasoning_latents_len, 
         )
-        action_budgets = list(getattr(config, "trigger_action_budgets", None) or [])
+        action_budgets = list(getattr(config, "router_action_budgets", None) or [])
         if not action_budgets:
-            action_budgets = list(getattr(config, "inference_latents_budgets", None) or [])
+            action_budgets = list(getattr(config, "reasoning_latents_budgets", None) or [])
         if not action_budgets:
             action_budgets = [4, 8, 16]
-        self.trigger_action_budgets = [int(x) for x in action_budgets]
-        self.trigger_num_actions = 2 * len(self.trigger_action_budgets)
-        self.trigger = MemGenTrigger(
-            trigger_model, config.trigger_active, num_actions=self.trigger_num_actions
+        self.router_action_budgets = [int(x) for x in action_budgets]
+        self.router_num_actions = 2 * len(self.router_action_budgets)
+        self.router = MemGenRouter(
+            router_model, config.router_active, num_actions=self.router_num_actions
         )
         self.reasoner = base_model
         self.processing_class = base_processing_class
@@ -76,20 +76,20 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             self.tokenizer = base_processing_class
             self.is_vlm = False
         
-        # projection layers for mapping embeddings between reasoner and weaver
-        # map reasoner input embeddings to weaver input embeddings
+        # projection layers for mapping embeddings between reasoner and injector
+        # map reasoner input embeddings to injector input embeddings
         reasoner_hidden_size = self.config.hidden_size
-        weaver_hidden_size = weaver_model.base_model.config.hidden_size
-        self.reasoner_to_weaver = nn.Linear(
-            reasoner_hidden_size, weaver_hidden_size
+        injector_hidden_size = injector_model.base_model.config.hidden_size
+        self.reasoner_to_injector = nn.Linear(
+            reasoner_hidden_size, injector_hidden_size
         )
-        # Map weaver hidden states to reasoner input embeddings
-        self.weaver_to_reasoner = nn.Linear(
-            weaver_hidden_size, reasoner_hidden_size
+        # Map injector hidden states to reasoner input embeddings
+        self.injector_to_reasoner = nn.Linear(
+            injector_hidden_size, reasoner_hidden_size
         )
         embed_dtype = base_model.get_input_embeddings().weight.dtype
-        self.reasoner_to_weaver = self.reasoner_to_weaver.to(dtype=embed_dtype)
-        self.weaver_to_reasoner = self.weaver_to_reasoner.to(dtype=embed_dtype)
+        self.reasoner_to_injector = self.reasoner_to_injector.to(dtype=embed_dtype)
+        self.injector_to_reasoner = self.injector_to_reasoner.to(dtype=embed_dtype)
         
         self.delimiters: list[str] = [",", ".", "\n"]  # delimiters for detecting augmentation points
         self.max_missing_image_warnings: int = 20
@@ -152,18 +152,18 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
         if hasattr(self.reasoner, "gradient_checkpointing_enable"):
             self.reasoner.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
-        if hasattr(self.weaver, "model") and hasattr(self.weaver.model, "gradient_checkpointing_enable"):
-            self.weaver.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
-        if hasattr(self.trigger, "model") and hasattr(self.trigger.model, "gradient_checkpointing_enable"):
-            self.trigger.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        if hasattr(self.injector, "model") and hasattr(self.injector.model, "gradient_checkpointing_enable"):
+            self.injector.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        if hasattr(self.router, "model") and hasattr(self.router.model, "gradient_checkpointing_enable"):
+            self.router.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
 
     def gradient_checkpointing_disable(self):
         if hasattr(self.reasoner, "gradient_checkpointing_disable"):
             self.reasoner.gradient_checkpointing_disable()
-        if hasattr(self.weaver, "model") and hasattr(self.weaver.model, "gradient_checkpointing_disable"):
-            self.weaver.model.gradient_checkpointing_disable()
-        if hasattr(self.trigger, "model") and hasattr(self.trigger.model, "gradient_checkpointing_disable"):
-            self.trigger.model.gradient_checkpointing_disable()
+        if hasattr(self.injector, "model") and hasattr(self.injector.model, "gradient_checkpointing_disable"):
+            self.injector.model.gradient_checkpointing_disable()
+        if hasattr(self.router, "model") and hasattr(self.router.model, "gradient_checkpointing_disable"):
+            self.router.model.gradient_checkpointing_disable()
 
     @property
     def is_gradient_checkpointing(self) -> bool:
@@ -251,9 +251,9 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         
         tokenizer = self.tokenizer
         reasoner = self.reasoner
-        weaver = self.weaver
+        injector = self.injector
         delimiters = self.delimiters
-        max_augment_num = self.config.max_inference_aug_num  # Limit the number of inference augmentation points to avoid excessive augmentation
+        max_augment_num = self.config.max_reasoning_aug_num  # Limit the number of inference augmentation points to avoid excessive augmentation
         device = self.device
         embeds_dtype = reasoner.get_input_embeddings().weight.dtype
         B, _ = input_ids.shape
@@ -290,7 +290,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         current_position_ids = base_position_ids[..., :0]
 
         # Iterate over the selected augmentation points
-        inference_inject_count = 0
+        reasoning_inject_count = 0
         for aug_point_idx in augmentation_indices:
             # Slice the current segment of original embeddings and attention mask
             segment_inputs_embeds = inputs_embeds[:, current_start_idx:aug_point_idx]
@@ -306,63 +306,63 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             current_visual_latents_mask = torch.cat([current_visual_latents_mask, segment_latents_mask], dim=1)
             current_reasoning_latents_mask = torch.cat([current_reasoning_latents_mask, segment_latents_mask], dim=1)
 
-            # Map reasoner embeddings to weaver embeddings for augmentation
-            weaver_inputs_embeds = self.reasoner_to_weaver(current_inputs_embeds)
+            # Map reasoner embeddings to injector embeddings for augmentation
+            injector_inputs_embeds = self.reasoner_to_injector(current_inputs_embeds)
 
             # Determine whether this point is the end of the prompt (prompt augmentation)
             is_prompt_end_aug = (labels[:, aug_point_idx] != -100).all() and (labels[:, aug_point_idx-1] == -100).all().item()
             
-            # Depending on type, use weaver to augment prompt or inference
+            # Depending on type, use injector to augment with visual or reasoning latents
             if is_prompt_end_aug:
                 inject_is_visual = True
-                weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt(
-                    weaver_inputs_embeds, current_attention_mask, current_position_ids
+                injector_hidden_states, attn_mask, pos_ids = injector.augment_visual(
+                    injector_inputs_embeds, current_attention_mask, current_position_ids
                 )
             else:
-                # Stage2 SFT: mix prompt/inference latents and subsample budgets {4,8,16}.
-                source = getattr(self.config, "inference_latents_source", "inference")
-                budgets = getattr(self.config, "inference_latents_budgets", []) or []
-                visual_prob = float(getattr(self.config, "inference_latents_visual_prob", 0.5))
+                # Stage2 SFT: mix visual/reasoning latents and subsample budgets {4,8,16}.
+                source = getattr(self.config, "reasoning_latents_source", "reasoning")
+                budgets = getattr(self.config, "reasoning_latents_budgets", []) or []
+                visual_prob = float(getattr(self.config, "reasoning_latents_visual_prob", 0.5))
 
-                if source not in {"inference", "prompt", "alternate", "random"}:
-                    raise ValueError(f"Unsupported inference_latents_source={source!r}")
+                if source not in {"reasoning", "visual", "alternate", "random"}:
+                    raise ValueError(f"Unsupported reasoning_latents_source={source!r}")
 
-                if source == "inference":
-                    use_prompt_latents = False
-                elif source == "prompt":
-                    use_prompt_latents = True
+                if source == "reasoning":
+                    use_visual_latents = False
+                elif source == "visual":
+                    use_visual_latents = True
                 elif source == "alternate":
-                    use_prompt_latents = (inference_inject_count % 2 == 0)
+                    use_visual_latents = (reasoning_inject_count % 2 == 0)
                 else:  # random
-                    use_prompt_latents = (random.random() < visual_prob)
+                    use_visual_latents = (random.random() < visual_prob)
 
-                inference_inject_count += 1
-                inject_is_visual = bool(use_prompt_latents)
+                reasoning_inject_count += 1
+                inject_is_visual = bool(use_visual_latents)
 
                 k = None
                 if budgets:
-                    k = min(int(random.choice(list(budgets))), weaver.prompt_latents_num if use_prompt_latents else weaver.inference_latents_num)
-                if use_prompt_latents:
+                    k = min(int(random.choice(list(budgets))), injector.visual_latents_num if use_visual_latents else injector.reasoning_latents_num)
+                if use_visual_latents:
                     if k is None:
-                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt(
-                            weaver_inputs_embeds, current_attention_mask, current_position_ids
+                        injector_hidden_states, attn_mask, pos_ids = injector.augment_visual(
+                            injector_inputs_embeds, current_attention_mask, current_position_ids
                         )
                     else:
-                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_prompt_k(
-                            weaver_inputs_embeds, current_attention_mask, current_position_ids, k
+                        injector_hidden_states, attn_mask, pos_ids = injector.augment_visual_k(
+                            injector_inputs_embeds, current_attention_mask, current_position_ids, k
                         )
                 else:
                     if k is None:
-                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_inference(
-                            weaver_inputs_embeds, current_attention_mask, current_position_ids
+                        injector_hidden_states, attn_mask, pos_ids = injector.augment_reasoning(
+                            injector_inputs_embeds, current_attention_mask, current_position_ids
                         )
                     else:
-                        weaver_hidden_states, attn_mask, pos_ids = weaver.augment_inference_k(
-                            weaver_inputs_embeds, current_attention_mask, current_position_ids, k
+                        injector_hidden_states, attn_mask, pos_ids = injector.augment_reasoning_k(
+                            injector_inputs_embeds, current_attention_mask, current_position_ids, k
                         )
 
-            # Map weaver hidden states back to reasoner embeddings
-            latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
+            # Map injector hidden states back to reasoner embeddings
+            latent_inputs_embeds = self.injector_to_reasoner(injector_hidden_states)
 
             # Update accumulated embeddings and masks with the newly augmented segment
             current_inputs_embeds = torch.cat([current_inputs_embeds, latent_inputs_embeds], dim=1)
@@ -476,14 +476,14 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # assert valid_logits.shape[:2] == input_ids.shape
         return valid_logits, preserve_loss
 
-    def _sample_weaver_policy_actions(
+    def _sample_injector_policy_actions(
         self,
         input_ids: torch.LongTensor,
         sentence_augment_count: torch.LongTensor,
     ) -> torch.LongTensor:
         tokenizer = self.tokenizer
         delimiters = self.delimiters
-        max_augment_num = self.config.max_inference_aug_num
+        max_augment_num = self.config.max_reasoning_aug_num
         device = input_ids.device
         batch_size = input_ids.size(0)
 
@@ -494,21 +494,21 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         if eligible_indices.numel() == 0:
             return actions
 
-        budgets = list(getattr(self, "trigger_action_budgets", None) or [])
+        budgets = list(getattr(self, "router_action_budgets", None) or [])
         if not budgets:
-            budgets = list(getattr(self.config, "inference_latents_budgets", None) or [])
+            budgets = list(getattr(self.config, "reasoning_latents_budgets", None) or [])
         if not budgets:
             budgets = [4, 8, 16]
         budgets = [int(x) for x in budgets]
-        source = getattr(self.config, "inference_latents_source", "inference")
-        visual_prob = float(getattr(self.config, "inference_latents_visual_prob", 0.5))
-        if source not in {"inference", "prompt", "alternate", "random"}:
-            raise ValueError(f"Unsupported inference_latents_source={source!r}")
+        source = getattr(self.config, "reasoning_latents_source", "reasoning")
+        visual_prob = float(getattr(self.config, "reasoning_latents_visual_prob", 0.5))
+        if source not in {"reasoning", "visual", "alternate", "random"}:
+            raise ValueError(f"Unsupported reasoning_latents_source={source!r}")
 
         for idx in eligible_indices.tolist():
-            if source == "inference":
+            if source == "reasoning":
                 is_visual = False
-            elif source == "prompt":
+            elif source == "visual":
                 is_visual = True
             elif source == "alternate":
                 is_visual = (int(sentence_augment_count[idx].item()) % 2 == 0)
@@ -533,7 +533,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         assert input_ids.size(1) == prompt_len + augmentation_mask.size(1)
 
         reasoner = self.reasoner
-        weaver = self.weaver
+        injector = self.injector
         device = self.device
         embeds_dtype = reasoner.get_input_embeddings().weight.dtype
         input_ids = input_ids.to(device)
@@ -555,7 +555,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             attention_mask=attention_mask,
             image_grid_thw=image_grid_thw,
         )
-        budgets = list(getattr(self, "trigger_action_budgets", None) or [4, 8, 16])
+        budgets = list(getattr(self, "router_action_budgets", None) or [4, 8, 16])
         budgets = [int(x) for x in budgets]
         completion_len = augmentation_mask.size(1)
         per_sample_logps = []
@@ -597,11 +597,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 pre_pos = prompt_pos[:, :insert_idx]
                 post_pos = prompt_pos[:, insert_idx:]
 
-            weaver_inputs = self.reasoner_to_weaver(pre_embeds)
-            weaver_hidden, latent_attention, _ = weaver.augment_prompt(
-                weaver_inputs, pre_attention, pre_pos
+            injector_inputs = self.reasoner_to_injector(pre_embeds)
+            injector_hidden, latent_attention, _ = injector.augment_visual(
+                injector_inputs, pre_attention, pre_pos
             )
-            latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+            latent_embeds = self.injector_to_reasoner(injector_hidden)
             latent_pos = self._extend_position_ids(pre_pos, latent_embeds.size(1))
             if post_pos.numel() > 0:
                 post_pos = post_pos + latent_embeds.size(1)
@@ -618,18 +618,18 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                     token_num = int(budgets[budget_idx])
                     is_visual = action_id < len(budgets)
 
-                    weaver_inputs = self.reasoner_to_weaver(current_embeds)
+                    injector_inputs = self.reasoner_to_injector(current_embeds)
                     if is_visual:
-                        k = min(token_num, weaver.prompt_latents_num)
-                        weaver_hidden, latent_attention, _ = weaver.augment_prompt_k(
-                            weaver_inputs, current_attention, current_pos, k
+                        k = min(token_num, injector.visual_latents_num)
+                        injector_hidden, latent_attention, _ = injector.augment_visual_k(
+                            injector_inputs, current_attention, current_pos, k
                         )
                     else:
-                        k = min(token_num, weaver.inference_latents_num)
-                        weaver_hidden, latent_attention, _ = weaver.augment_inference_k(
-                            weaver_inputs, current_attention, current_pos, k
+                        k = min(token_num, injector.reasoning_latents_num)
+                        injector_hidden, latent_attention, _ = injector.augment_reasoning_k(
+                            injector_inputs, current_attention, current_pos, k
                         )
-                    latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+                    latent_embeds = self.injector_to_reasoner(injector_hidden)
                     latent_pos = self._extend_position_ids(current_pos, latent_embeds.size(1))
                     current_embeds = torch.cat([current_embeds, latent_embeds], dim=1)
                     current_attention = torch.cat([current_attention, latent_attention], dim=1)
@@ -738,7 +738,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             # Stage2 SFT samples can choose different latent banks per rank. Keep both
             # latent banks attached to autograd so DDP/ZeRO sees a consistent graph.
             loss = loss + 0.0 * (
-                self.weaver.prompt_query_latents.sum() + self.weaver.inference_query_latents.sum()
+                self.injector.visual_query_latents.sum() + self.injector.reasoning_query_latents.sum()
             )
 
         # Return model outputs
@@ -753,14 +753,14 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         attention_mask: torch.Tensor,
         generation_config: GenerationConfig = None, 
         return_augmentation_mask: bool = False,
-        use_weaver_policy: bool = False,
+        use_injector_policy: bool = False,
         **kwargs
     ) -> Union[torch.LongTensor, tuple[torch.LongTensor, torch.LongTensor]]: 
         
         tokenizer = self.tokenizer
         reasoner = self.reasoner
-        weaver = self.weaver
-        max_augment_num = self.config.max_inference_aug_num
+        injector = self.injector
+        max_augment_num = self.config.max_reasoning_aug_num
         invalid_token_id = -100
         self._maybe_warn_missing_images(
             input_ids=input_ids,
@@ -814,7 +814,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         # Generation Loop Initialization
         sentence_augment_count = torch.zeros(B, dtype=torch.int, device=device)
         
-        # NOTE - Whether to call the trigger and insert latent memory before generating the token at this position
+        # NOTE - Whether to call the router and insert latent memory before generating the token at this position
         # - augmentation_pos[b][i] == -100: no router action sampled at this step
         # - augmentation_pos[b][i] in [0..(2*len(budgets)-1)]: router action id (Visual/Reasoning × budgets)
         augmentation_pos = torch.full((B, max_new_tokens), fill_value=invalid_token_id, device=device) 
@@ -861,11 +861,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                     pre_pos = current_position_ids[:, :insert_idx]
                     post_pos = current_position_ids[:, insert_idx:]
 
-                weaver_inputs_embeds = self.reasoner_to_weaver(pre_embeds)
-                weaver_hidden_states, attn_mask, _ = weaver.augment_prompt(
-                    weaver_inputs_embeds, pre_attn, pre_pos
+                injector_inputs_embeds = self.reasoner_to_injector(pre_embeds)
+                injector_hidden_states, attn_mask, _ = injector.augment_visual(
+                    injector_inputs_embeds, pre_attn, pre_pos
                 )
-                latent_inputs_embeds = self.weaver_to_reasoner(weaver_hidden_states)
+                latent_inputs_embeds = self.injector_to_reasoner(injector_hidden_states)
                 lat_pos = self._extend_position_ids(pre_pos, latent_inputs_embeds.size(1))
 
                 # Shift the post segment position ids to account for inserted memory tokens.
@@ -886,8 +886,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             else:
                 if (sentence_augment_count >= max_augment_num).all():
                     augment_decision = torch.full((B,), fill_value=invalid_token_id, dtype=torch.long, device=device)
-                elif use_weaver_policy:
-                    augment_decision = self._sample_weaver_policy_actions(
+                elif use_injector_policy:
+                    augment_decision = self._sample_injector_policy_actions(
                         current_input_ids,
                         sentence_augment_count=sentence_augment_count,
                     )
@@ -910,7 +910,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 sentence_augment_count[augment_indices] += 1
 
                 if i != 0:
-                    budgets = list(getattr(self, "trigger_action_budgets", None) or [4, 8, 16])
+                    budgets = list(getattr(self, "router_action_budgets", None) or [4, 8, 16])
 
                     # Build augmented sequences per action id (vectorized by grouping).
                     augmented = {}
@@ -931,15 +931,15 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                         else:
                             cand_pos = current_position_ids[group_idx]
 
-                        weaver_inputs = self.reasoner_to_weaver(cand_embeds)
+                        injector_inputs = self.reasoner_to_injector(cand_embeds)
                         if is_visual:
-                            k = min(token_num, weaver.prompt_latents_num)
-                            weaver_hidden, attn_mask, _ = weaver.augment_prompt_k(weaver_inputs, cand_attention, cand_pos, k)
+                            k = min(token_num, injector.visual_latents_num)
+                            injector_hidden, attn_mask, _ = injector.augment_visual_k(injector_inputs, cand_attention, cand_pos, k)
                         else:
-                            k = min(token_num, weaver.inference_latents_num)
-                            weaver_hidden, attn_mask, _ = weaver.augment_inference_k(weaver_inputs, cand_attention, cand_pos, k)
+                            k = min(token_num, injector.reasoning_latents_num)
+                            injector_hidden, attn_mask, _ = injector.augment_reasoning_k(injector_inputs, cand_attention, cand_pos, k)
 
-                        latent_embeds = self.weaver_to_reasoner(weaver_hidden)
+                        latent_embeds = self.injector_to_reasoner(injector_hidden)
                         cand_embeds = torch.cat([cand_embeds, latent_embeds], dim=1)
                         cand_attention = torch.cat([cand_attention, attn_mask], dim=1)
                         cand_lat_pos = self._extend_position_ids(cand_pos, latent_embeds.size(1))
@@ -1064,51 +1064,51 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         torch_dtype = torch.bfloat16
 
         # max augment numbers
-        max_prompt_aug_num = config_dict.get("max_prompt_aug_num", 1)
-        max_inference_aug_num = config_dict.get("max_inference_aug_num", 5)
-        random_inference_aug = config_dict.get("random_inference_aug", False)
-        inference_latents_source = config_dict.get("inference_latents_source", "inference")
-        inference_latents_budgets = config_dict.get("inference_latents_budgets", [])
-        inference_latents_visual_prob = config_dict.get("inference_latents_visual_prob", 0.5)
+        max_visual_aug_num = config_dict.get("max_visual_aug_num", 1)
+        max_reasoning_aug_num = config_dict.get("max_reasoning_aug_num", 5)
+        random_reasoning_aug = config_dict.get("random_reasoning_aug", False)
+        reasoning_latents_source = config_dict.get("reasoning_latents_source", "inference")
+        reasoning_latents_budgets = config_dict.get("reasoning_latents_budgets", [])
+        reasoning_latents_visual_prob = config_dict.get("reasoning_latents_visual_prob", 0.5)
         sft_preserve_epsilon = config_dict.get("sft_preserve_epsilon", 0.0)
         sft_preserve_margin = config_dict.get("sft_preserve_margin", 0.2)
-        trigger_action_budgets = config_dict.get("trigger_action_budgets", None)
+        router_action_budgets = config_dict.get("router_action_budgets", None)
 
-        # Weaver configs
-        weaver_config = config_dict.get("weaver", {})
-        prompt_latents_len = weaver_config.get("prompt_latents_len", 8)
-        inference_latents_len = weaver_config.get("inference_latents_len", 8)
-        weaver_lora_config_dict = weaver_config.get("lora_config", None)
-        weaver_model_name = weaver_config.get("model_name", None)
+        # Injector configs
+        injector_config = config_dict.get("injector", {})
+        visual_latents_len = injector_config.get("visual_latents_len", 8)
+        reasoning_latents_len = injector_config.get("reasoning_latents_len", 8)
+        injector_lora_config_dict = injector_config.get("lora_config", None)
+        injector_model_name = injector_config.get("model_name", None)
 
-        # Trigger configs
-        trigger_config = config_dict.get("trigger", {})
-        trigger_active = trigger_config.get("active", False)
-        trigger_lora_config_dict = trigger_config.get("lora_config", None)
-        trigger_model_name = trigger_config.get("model_name", None)
+        # Router configs
+        router_config = config_dict.get("router", {})
+        router_active = router_config.get("active", False)
+        router_lora_config_dict = router_config.get("lora_config", None)
+        router_model_name = router_config.get("model_name", None)
 
         from transformers import AutoConfig, AutoModelForVision2Seq, AutoProcessor
         base_config = AutoConfig.from_pretrained(model_name)
         memgen_config = MemGenConfig.from_pretrained(
             model_name, 
 
-            max_prompt_aug_num=max_prompt_aug_num,
-            max_inference_aug_num=max_inference_aug_num,
-            # weaver
-            prompt_latents_len=prompt_latents_len,
-            inference_latents_len=inference_latents_len,
-            weaver_lora_config=weaver_lora_config_dict,
-            # trigger
-            trigger_active=trigger_active,
-            trigger_lora_config=trigger_lora_config_dict,
-            random_inference_aug=random_inference_aug
+            max_visual_aug_num=max_visual_aug_num,
+            max_reasoning_aug_num=max_reasoning_aug_num,
+            # injector
+            visual_latents_len=visual_latents_len,
+            reasoning_latents_len=reasoning_latents_len,
+            injector_lora_config=injector_lora_config_dict,
+            # router
+            router_active=router_active,
+            router_lora_config=router_lora_config_dict,
+            random_reasoning_aug=random_reasoning_aug
             ,
-            inference_latents_source=inference_latents_source,
-            inference_latents_budgets=inference_latents_budgets,
-            inference_latents_visual_prob=inference_latents_visual_prob,
+            reasoning_latents_source=reasoning_latents_source,
+            reasoning_latents_budgets=reasoning_latents_budgets,
+            reasoning_latents_visual_prob=reasoning_latents_visual_prob,
             sft_preserve_epsilon=sft_preserve_epsilon,
             sft_preserve_margin=sft_preserve_margin,
-            trigger_action_budgets=trigger_action_budgets,
+            router_action_budgets=router_action_budgets,
         )
         
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
@@ -1119,19 +1119,19 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         )
         base_processing_class = AutoProcessor.from_pretrained(model_name)
 
-        if weaver_model_name != model_name:
-            weaver_model = AutoModelForVision2Seq.from_pretrained(
-                weaver_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
+        if injector_model_name != model_name:
+            injector_model = AutoModelForVision2Seq.from_pretrained(
+                injector_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
             )
         else:
-            weaver_model = base_model
+            injector_model = base_model
         
-        if trigger_model_name != model_name:
-            trigger_model = AutoModelForVision2Seq.from_pretrained(
-                trigger_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
+        if router_model_name != model_name:
+            router_model = AutoModelForVision2Seq.from_pretrained(
+                router_model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
             )
         else:
-            trigger_model = base_model
+            router_model = base_model
         
         load_model_path = config_dict.get("load_model_path", None)
         if not load_model_path:
@@ -1139,8 +1139,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 config=memgen_config, 
                 base_model=base_model, 
                 base_processing_class=base_processing_class,
-                weaver_model=weaver_model,
-                trigger_model=trigger_model
+                injector_model=injector_model,
+                router_model=router_model
             )
         else:
             model = cls.from_pretrained(
@@ -1148,29 +1148,29 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
                 config=memgen_config,
                 base_model=base_model,
                 base_processing_class=base_processing_class,
-                weaver_model=weaver_model,
-                trigger_model=trigger_model,
+                injector_model=injector_model,
+                router_model=router_model,
                 ignore_mismatched_sizes=True,
             )
 
         load_latents_path = config_dict.get("load_latents_path", None)
         if load_latents_path:
             state = load_state_dict_from_safetensor(load_latents_path)
-            prompt_key = "weaver.prompt_query_latents"
-            infer_key = "weaver.inference_query_latents"
+            prompt_key = "injector.visual_query_latents"
+            infer_key = "injector.reasoning_query_latents"
             if prompt_key in state:
-                tensor = state[prompt_key].to(device=model.weaver.prompt_query_latents.device, dtype=model.weaver.prompt_query_latents.dtype)
-                if tensor.shape != model.weaver.prompt_query_latents.shape:
+                tensor = state[prompt_key].to(device=model.injector.visual_query_latents.device, dtype=model.injector.visual_query_latents.dtype)
+                if tensor.shape != model.injector.visual_query_latents.shape:
                     raise ValueError(
-                        f"Latent shape mismatch for {prompt_key}: expected {tuple(model.weaver.prompt_query_latents.shape)}, got {tuple(tensor.shape)}"
+                        f"Latent shape mismatch for {prompt_key}: expected {tuple(model.injector.visual_query_latents.shape)}, got {tuple(tensor.shape)}"
                     )
-                model.weaver.prompt_query_latents.data.copy_(tensor)
+                model.injector.visual_query_latents.data.copy_(tensor)
             if infer_key in state:
-                tensor = state[infer_key].to(device=model.weaver.inference_query_latents.device, dtype=model.weaver.inference_query_latents.dtype)
-                if tensor.shape != model.weaver.inference_query_latents.shape:
+                tensor = state[infer_key].to(device=model.injector.reasoning_query_latents.device, dtype=model.injector.reasoning_query_latents.dtype)
+                if tensor.shape != model.injector.reasoning_query_latents.shape:
                     raise ValueError(
-                        f"Latent shape mismatch for {infer_key}: expected {tuple(model.weaver.inference_query_latents.shape)}, got {tuple(tensor.shape)}"
+                        f"Latent shape mismatch for {infer_key}: expected {tuple(model.injector.reasoning_query_latents.shape)}, got {tuple(tensor.shape)}"
                     )
-                model.weaver.inference_query_latents.data.copy_(tensor)
+                model.injector.reasoning_query_latents.data.copy_(tensor)
         
         return model

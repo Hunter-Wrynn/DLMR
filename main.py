@@ -52,13 +52,13 @@ def build_working_dir(config: Config) -> str:
     model_name = Path(str(config.model_cfg.model_name)).name
     parent_dir = os.path.join("results", mode, dataset_name, model_name)
 
-    # name: <prompt_aug_num>_<prompt_latents_len>_<inference_aug_num>_<inference_latents_len>_<timestamp>
-    max_prompt_aug_num = config.model_cfg.max_prompt_aug_num
-    prompt_latents_len = config.model_cfg.weaver.prompt_latents_len
-    max_inference_aug_num = config.model_cfg.max_inference_aug_num
-    inference_latents_len = config.model_cfg.weaver.inference_latents_len
+    # name: <visual_aug_num>_<visual_latents_len>_<reasoning_aug_num>_<reasoning_latents_len>_<timestamp>
+    max_visual_aug_num = config.model_cfg.max_visual_aug_num
+    visual_latents_len = config.model_cfg.injector.visual_latents_len
+    max_reasoning_aug_num = config.model_cfg.max_reasoning_aug_num
+    reasoning_latents_len = config.model_cfg.injector.reasoning_latents_len
     time = datetime.now().strftime("%Y%m%d-%H%M%S")
-    working_dir = f"pn={max_prompt_aug_num}_pl={prompt_latents_len}_in={max_inference_aug_num}_il={inference_latents_len}_{time}" 
+    working_dir = f"vn={max_visual_aug_num}_vl={visual_latents_len}_rn={max_reasoning_aug_num}_rl={reasoning_latents_len}_{time}"
 
     return os.path.join(parent_dir, working_dir)
 

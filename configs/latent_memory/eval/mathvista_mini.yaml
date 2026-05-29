@@ -2,16 +2,16 @@ model:
   model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
   load_model_path: null
 
-  max_prompt_aug_num: 1
-  max_inference_aug_num: 5
-  random_inference_aug: True
-  inference_latents_budgets: [4, 8, 16]
-  trigger_action_budgets: [4, 8, 16]
+  max_visual_aug_num: 1
+  max_reasoning_aug_num: 5
+  random_reasoning_aug: True
+  reasoning_latents_budgets: [4, 8, 16]
+  router_action_budgets: [4, 8, 16]
 
-  weaver:
+  injector:
     model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
-    prompt_latents_len: 8
-    inference_latents_len: 16
+    visual_latents_len: 8
+    reasoning_latents_len: 16
 
     lora_config:
       r: 16
@@ -21,7 +21,7 @@ model:
       bias: "none"
       task_type: "CAUSAL_LM"
 
-  trigger:
+  router:
     model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
     active: False
 
@@ -46,8 +46,8 @@ run:
   seed: 42
 
   mode: evaluate
-  train_weaver: False
-  train_trigger: False
+  train_injector: False
+  train_router: False
   eval_prompt_style: openmm
 
   interaction:

@@ -3,20 +3,20 @@ model:
   load_model_path: null
   load_latents_path: null
 
-  max_prompt_aug_num: 1
-  max_inference_aug_num: 5
-  random_inference_aug: False
-  inference_latents_source: alternate
-  inference_latents_budgets: [4, 8, 16]
-  inference_latents_visual_prob: 0.5
-  trigger_action_budgets: [4, 8, 16]
+  max_visual_aug_num: 1
+  max_reasoning_aug_num: 5
+  random_reasoning_aug: False
+  reasoning_latents_source: alternate
+  reasoning_latents_budgets: [4, 8, 16]
+  reasoning_latents_visual_prob: 0.5
+  router_action_budgets: [4, 8, 16]
   sft_preserve_epsilon: 0.001
   sft_preserve_margin: 0.2
 
-  weaver:
+  injector:
     model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
-    prompt_latents_len: 8
-    inference_latents_len: 16
+    visual_latents_len: 8
+    reasoning_latents_len: 16
 
     lora_config:
       r: 16
@@ -26,7 +26,7 @@ model:
       bias: "none"
       task_type: "CAUSAL_LM"
 
-  trigger:
+  router:
     model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
     active: False
 
@@ -66,12 +66,12 @@ run:
   seed: 42
 
   mode: train
-  train_weaver: True
-  train_weaver_method: sft
-  train_trigger: False
-  train_trigger_method: grpo
+  train_injector: True
+  train_injector_method: sft
+  train_router: False
+  train_router_method: grpo
 
-  weaver:
+  injector:
     sft:
       num_train_epochs: 1
       per_device_train_batch_size: 1
@@ -132,7 +132,7 @@ run:
       report_to:
         - tensorboard
 
-  trigger:
+  router:
     grpo:
       num_train_epochs: 2
       per_device_train_batch_size: 8

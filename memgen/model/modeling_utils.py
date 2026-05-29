@@ -10,8 +10,8 @@ from transformers.generation.utils import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from memgen.model.trigger import MemGenTrigger
-from memgen.model.weaver import MemGenWeaver
+from memgen.model.router import MemGenRouter
+from memgen.model.injector import MemGenInjector
 from memgen.utils import (
     fix_model_parameters,
     open_model_parameters
@@ -24,51 +24,51 @@ class MemGenOutputWithPast(CausalLMOutputWithPast):
 class MemGenLoraSwitchMixin:
 
     def _insert_lora_adapters(
-        self, 
-        weaver_model: PreTrainedModel, 
-        weaver_lora_config: dict, 
-        trigger_model: PreTrainedModel, 
-        trigger_lora_config: dict
+        self,
+        injector_model: PreTrainedModel,
+        injector_lora_config: dict,
+        router_model: PreTrainedModel,
+        router_lora_config: dict
     ) -> tuple[PeftModel, PeftModel, PeftModel]:
-        
-        same_model = weaver_model is trigger_model
-        weaver_lora_config = LoraConfig(**weaver_lora_config)
-        trigger_lora_config = LoraConfig(**trigger_lora_config)
-        
+
+        same_model = injector_model is router_model
+        injector_lora_config = LoraConfig(**injector_lora_config)
+        router_lora_config = LoraConfig(**router_lora_config)
+
         if same_model:
             peft_model = PeftModel(
-                weaver_model, weaver_lora_config, adapter_name=MemGenWeaver.adapter_name
+                injector_model, injector_lora_config, adapter_name=MemGenInjector.adapter_name
             )
-            peft_model.add_adapter(peft_config=trigger_lora_config, adapter_name=MemGenTrigger.adapter_name)
+            peft_model.add_adapter(peft_config=router_lora_config, adapter_name=MemGenRouter.adapter_name)
             return peft_model, peft_model
-        
+
         else:
-            weaver_model_with_lora = PeftModel(
-                weaver_model, weaver_lora_config, adapter_name=MemGenWeaver.adapter_name
+            injector_model_with_lora = PeftModel(
+                injector_model, injector_lora_config, adapter_name=MemGenInjector.adapter_name
             )
-            trigger_model_with_lora = PeftModel(
-                trigger_model, trigger_lora_config, adapter_name=MemGenTrigger.adapter_name
+            router_model_with_lora = PeftModel(
+                router_model, router_lora_config, adapter_name=MemGenRouter.adapter_name
             )
-            return weaver_model_with_lora, trigger_model_with_lora
-    
-    def fix_component(self, name: Literal["weaver", "trigger"]):
+            return injector_model_with_lora, router_model_with_lora
+
+    def fix_component(self, name: Literal["injector", "router"]):
 
         component = getattr(self, name)
         fix_model_parameters(component)
-        if name == "weaver":
-            fix_model_parameters(self.weaver_to_reasoner)
-            fix_model_parameters(self.reasoner_to_weaver)
-    
-    def open_component(self, name: Literal["weaver", "trigger"]):
+        if name == "injector":
+            fix_model_parameters(self.injector_to_reasoner)
+            fix_model_parameters(self.reasoner_to_injector)
 
-        component = getattr(self, name)  
+    def open_component(self, name: Literal["injector", "router"]):
+
+        component = getattr(self, name)
         open_model_parameters(component)
-        if name == "weaver":
-            open_model_parameters(self.weaver_to_reasoner)
-            open_model_parameters(self.reasoner_to_weaver)        
-        
+        if name == "injector":
+            open_model_parameters(self.injector_to_reasoner)
+            open_model_parameters(self.reasoner_to_injector)
+
         fix_model_parameters(component.model.base_model)
-        
+
         for p in component.model.named_parameters():
             if f"lora_A.{name}" in p[0] or f"lora_B.{name}" in p[0]:
                 p[1].requires_grad = True
@@ -138,36 +138,36 @@ class MemGenGenerationMixin(GenerationMixin):
         assert input_ids.shape == labels.shape
         B, seq_len = input_ids.size(0), input_ids.size(1)
 
-        prompt_augment_idx = []
-        inference_augment_idx = []
+        visual_augment_idx = []
+        reasoning_augment_idx = []
 
         for i in range(1, seq_len):  # Skip the first token and last token for augmentation
             # Detect the boundary between prompt and label for prompt augmentation
             if (labels[:, i] != -100).all() and (labels[:, i - 1] == -100).all():
-                prompt_augment_idx.append(i)
+                visual_augment_idx.append(i)
 
             # Detect valid label regions for inference augmentation
             elif (labels[:, i] != -100).all() and (labels[:, i - 1] != -100).all():
                 batch_tokens_before_i = input_ids[:, :i]
                 # Assume check_ends_with_delimiter is defined
                 if any(self._check_ends_with_delimiter(batch_tokens_before_i, tokenizer, delimiters)):
-                    inference_augment_idx.append(i)
+                    reasoning_augment_idx.append(i)
         
         # Ensure exactly one prompt augmentation point exists for single-turn processing
-        if len(prompt_augment_idx) != 1:
+        if len(visual_augment_idx) != 1:
             raise ValueError("Single-turn forward must have exactly one prompt augment index")
 
-        final_points = prompt_augment_idx[:1]
+        final_points = visual_augment_idx[:1]
 
         # Limit the number of inference augmentation points to max_num
-        if len(inference_augment_idx) > max_num:
-            if self.config.random_inference_aug:
-                inference_augment_idx = random.sample(inference_augment_idx, max_num)
-                inference_augment_idx.sort()
+        if len(reasoning_augment_idx) > max_num:
+            if self.config.random_reasoning_aug:
+                reasoning_augment_idx = random.sample(reasoning_augment_idx, max_num)
+                reasoning_augment_idx.sort()
             else:
-                inference_augment_idx = inference_augment_idx[:max_num]
+                reasoning_augment_idx = reasoning_augment_idx[:max_num]
 
-        final_points.extend(inference_augment_idx)
+        final_points.extend(reasoning_augment_idx)
         
         if len(final_points) == 0:
             raise RuntimeError("No valid augmentation points found")
@@ -189,8 +189,8 @@ class MemGenGenerationMixin(GenerationMixin):
             
         tokenizer = self.tokenizer
         delimiters = self.delimiters
-        trigger = self.trigger
-        max_augment_num = self.config.max_inference_aug_num
+        router = self.router
+        max_augment_num = self.config.max_reasoning_aug_num
 
         batch_size = input_ids.size(0)
         
@@ -213,38 +213,38 @@ class MemGenGenerationMixin(GenerationMixin):
             aug_vector[ends_with_delimiters] = 0
             over_limit = (sentence_augment_count >= max_augment_num)
             aug_vector[over_limit] = -100
-            trigger_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
+            router_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
 
-        if trigger_indices.numel() > 0:
+        if router_indices.numel() > 0:
             if (
                 pixel_values is not None
                 and isinstance(pixel_values, torch.Tensor)
                 and pixel_values.numel() > 0
                 and pixel_values.dim() == 2
             ):
-                trigger_logits = trigger(
+                router_logits = router(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     pixel_values=pixel_values,
                     image_grid_thw=image_grid_thw,
                 )
-                last_token_logits = trigger_logits[trigger_indices, -1]  # [eligible, 2]
+                last_token_logits = router_logits[router_indices, -1]  # [eligible, 2]
             else:
                 pv = None
                 ig = None
                 if pixel_values is not None and isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0:
-                    pv = pixel_values[trigger_indices]
+                    pv = pixel_values[router_indices]
                 if image_grid_thw is not None and isinstance(image_grid_thw, torch.Tensor) and image_grid_thw.numel() > 0:
-                    ig = image_grid_thw[trigger_indices]
-                trigger_logits = trigger(
-                    input_ids=input_ids[trigger_indices],
-                    attention_mask=attention_mask[trigger_indices],
-                    position_ids=position_ids[:, trigger_indices, :] if position_ids.dim() == 3 else position_ids[trigger_indices],
+                    ig = image_grid_thw[router_indices]
+                router_logits = router(
+                    input_ids=input_ids[router_indices],
+                    attention_mask=attention_mask[router_indices],
+                    position_ids=position_ids[:, router_indices, :] if position_ids.dim() == 3 else position_ids[router_indices],
                     pixel_values=pv,
                     image_grid_thw=ig,
                 )
-                last_token_logits = trigger_logits[:, -1]  # [eligible, 2]
+                last_token_logits = router_logits[:, -1]  # [eligible, 2]
 
             next_tokens = self._get_next_token(
                 last_token_logits,
@@ -252,7 +252,7 @@ class MemGenGenerationMixin(GenerationMixin):
                 temperature=temperature
             ).view(-1)
 
-            aug_vector[trigger_indices] = next_tokens
+            aug_vector[router_indices] = next_tokens
 
         return aug_vector
 

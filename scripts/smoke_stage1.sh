@@ -19,14 +19,14 @@ fi
   --cfg-path configs/latent_memory/openmm_stage1.yaml \
   --options \
   model.model_name "${MODEL}" \
-  model.weaver.model_name "${MODEL}" \
-  model.trigger.model_name "${MODEL}" \
+  model.injector.model_name "${MODEL}" \
+  model.router.model_name "${MODEL}" \
   dataset.sft.max_samples "${MAX_SAMPLES}" \
   dataset.sft.num_workers 1 \
   run.mode train \
   run.train_stage1 True \
-  run.train_weaver False \
-  run.train_trigger False \
+  run.train_injector False \
+  run.train_router False \
   run.stage1.train_args.max_steps "${MAX_STEPS}" \
   run.stage1.train_args.num_train_epochs 1 \
   run.stage1.train_args.eval_strategy no \

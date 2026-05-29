@@ -5,8 +5,8 @@ from typing import Optional
 import logging
 
 
-class MemGenTrigger(nn.Module):
-    adapter_name = "trigger"
+class MemGenRouter(nn.Module):
+    adapter_name = "router"
 
     def __init__(
         self,
@@ -15,7 +15,7 @@ class MemGenTrigger(nn.Module):
         num_actions: int = 2,
     ):
         super().__init__()
-        
+
         self.active = active
         self.model = model
         dtype = model.base_model.get_input_embeddings().weight.dtype
@@ -25,15 +25,15 @@ class MemGenTrigger(nn.Module):
         self.output_layer = nn.Linear(model.base_model.config.hidden_size, self.num_actions).to(dtype=dtype)
 
     def forward(
-        self, 
-        input_ids: torch.LongTensor, 
+        self,
+        input_ids: torch.LongTensor,
         attention_mask: torch.LongTensor,
         position_ids: torch.Tensor,
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         **kwargs
     ) -> torch.FloatTensor:
-        
+
         if self.active:
             self.model.set_adapter(self.adapter_name)
             model_kwargs = dict(
@@ -47,7 +47,7 @@ class MemGenTrigger(nn.Module):
                 spatial_merge_unit = getattr(spatial_merge_unit, "spatial_merge_unit", 4)
                 if pixel_values.dim() == 2 and pixel_values.size(0) < spatial_merge_unit:
                     logging.warning(
-                        "Trigger received short pixel_values (shape=%s, spatial_merge_unit=%s); dropping vision inputs.",
+                        "Router received short pixel_values (shape=%s, spatial_merge_unit=%s); dropping vision inputs.",
                         tuple(pixel_values.shape),
                         spatial_merge_unit,
                     )
@@ -60,7 +60,7 @@ class MemGenTrigger(nn.Module):
             hidden_states = outputs.hidden_states[-1]
             logits = self.output_layer(hidden_states)
             self.model.disable_adapter()
-        
+
         else:
             batch_size, seq_len = input_ids.shape
             logits = torch.zeros(batch_size, seq_len, self.num_actions, device=input_ids.device)

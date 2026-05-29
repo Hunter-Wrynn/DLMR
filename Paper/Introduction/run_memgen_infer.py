@@ -60,8 +60,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--ckpt",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/results/train/openmm/Qwen2.5-VL-3B-Instruct/pn=1_pl=8_in=5_il=16_20260121-044729/trigger",
-        help="Path to a saved MemGen checkpoint directory (e.g., .../trigger).",
+        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/results/train/openmm/Qwen2.5-VL-3B-Instruct/pn=1_pl=8_in=5_il=16_20260121-044729/router",
+        help="Path to a saved MemGen checkpoint directory (e.g., .../router).",
     )
     parser.add_argument(
         "--parquet",
@@ -108,16 +108,16 @@ def main() -> None:
         "inference_latents_source": saved_cfg.get("inference_latents_source", "inference"),
         "inference_latents_budgets": saved_cfg.get("inference_latents_budgets", []),
         "inference_latents_visual_prob": float(saved_cfg.get("inference_latents_visual_prob", 0.5)),
-        "weaver": {
+        "injector": {
             "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
             "prompt_latents_len": int(saved_cfg.get("prompt_latents_len", 8)),
             "inference_latents_len": int(saved_cfg.get("inference_latents_len", 16)),
-            "lora_config": saved_cfg.get("weaver_lora_config") or {},
+            "lora_config": saved_cfg.get("injector_lora_config") or {},
         },
-        "trigger": {
+        "router": {
             "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
-            "active": bool(saved_cfg.get("trigger_active", True)),
-            "lora_config": saved_cfg.get("trigger_lora_config") or {},
+            "active": bool(saved_cfg.get("router_active", True)),
+            "lora_config": saved_cfg.get("router_lora_config") or {},
         },
         "sft_preserve_epsilon": float(saved_cfg.get("sft_preserve_epsilon", 0.0)),
         "sft_preserve_margin": float(saved_cfg.get("sft_preserve_margin", 0.2)),
@@ -179,8 +179,8 @@ def main() -> None:
         "top_p": float(args.top_p),
         "max_prompt_aug_num": model_cfg["max_prompt_aug_num"],
         "max_inference_aug_num": model_cfg["max_inference_aug_num"],
-        "prompt_latents_len": model_cfg["weaver"]["prompt_latents_len"],
-        "inference_latents_len": model_cfg["weaver"]["inference_latents_len"],
+        "prompt_latents_len": model_cfg["injector"]["prompt_latents_len"],
+        "inference_latents_len": model_cfg["injector"]["inference_latents_len"],
     }
 
     (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
@@ -196,7 +196,7 @@ def main() -> None:
     df.to_csv(out_dir / "augmentation_mask.csv", index=False)
 
     # Plot the augmentation decisions for quick visualization in the paper.
-    # -100: no router action sampled; otherwise action id (or 0/1 for binary trigger).
+    # -100: no router action sampled; otherwise action id (or 0/1 for binary router).
     import matplotlib.pyplot as plt
 
     plt.figure(figsize=(6.2, 1.9))

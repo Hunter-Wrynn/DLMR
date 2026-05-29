@@ -32,7 +32,7 @@ from memgen.model.modeling_memgen import MemGenModel
 
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
-class TriggerGRPOTrainer(GRPOTrainer):
+class RouterGRPOTrainer(GRPOTrainer):
     def __init__(
         self,
         model: MemGenModel,
@@ -102,7 +102,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         self.efficiency_reward_weight = float(getattr(self.args, "efficiency_reward_weight", 1.0))
 
         if self.beta != 0.0:
-            ref_model = create_reference_model(model.trigger)
+            ref_model = create_reference_model(model.router)
             self.ref_model = self.accelerator.prepare_model(ref_model, evaluation_mode=True)
         else:
             self.ref_model = None
@@ -261,7 +261,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # `model` may be wrapped by DDP/DeepSpeed; access the underlying module for attributes like `.trigger`.
+        # `model` may be wrapped by DDP/DeepSpeed; access the underlying module for attributes like `.router`.
         base_model = getattr(model, "module", model)
         prompt_len = attention_mask.size(1) - augmentation_mask.size(1)
         
@@ -272,8 +272,8 @@ class TriggerGRPOTrainer(GRPOTrainer):
                 return None
             if not isinstance(image_grid_thw, torch.Tensor) or image_grid_thw.numel() == 0:
                 return None
-            trigger_obj = base_model.trigger if hasattr(base_model, "trigger") else base_model
-            peft_model = getattr(trigger_obj, "model", None)
+            router_obj = base_model.router if hasattr(base_model, "router") else base_model
+            peft_model = getattr(router_obj, "model", None)
             peft_base_model = getattr(peft_model, "base_model", None)
             inner_model = getattr(peft_base_model, "model", None)
             get_rope_index = getattr(inner_model, "get_rope_index", None)
@@ -290,13 +290,13 @@ class TriggerGRPOTrainer(GRPOTrainer):
         if position_ids is None:
             position_ids = generate_position_ids(attention_mask)
 
-        trigger_module = base_model.trigger if hasattr(base_model, "trigger") else base_model
-        if not hasattr(trigger_module, "model") or not hasattr(trigger_module, "output_layer"):
+        router_module = base_model.router if hasattr(base_model, "router") else base_model
+        if not hasattr(router_module, "model") or not hasattr(router_module, "output_layer"):
             raise AttributeError(
-                "TriggerGRPOTrainer expects a MemGenModel with `.trigger` or a MemGenTrigger, "
+                "RouterGRPOTrainer expects a MemGenModel with `.router` or a MemGenRouter, "
                 f"got {type(base_model)}"
             )
-        augmentation_logits = trigger_module(
+        augmentation_logits = router_module(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -343,7 +343,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         num_images = prompt_inputs.get("num_images")
 
         # NOTE: For Qwen2.5-VL style processors, truncating `input_ids` can cut through the expanded image tokens
-        # while leaving `pixel_values/image_grid_thw` intact, which triggers a hard mismatch error at runtime.
+        # while leaving `pixel_values/image_grid_thw` intact, which routers a hard mismatch error at runtime.
         # Rely on dataset filtering instead of truncation for multimodal GRPO.
         gen_batch.batch["input_ids"] = prompt_ids.to(device) 
         gen_batch.batch["attention_mask"] = prompt_mask.to(device)
@@ -455,7 +455,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
                         prompt_mask,
                         generation_config=self.generation_config,
                         return_augmentation_mask=True,
-                        use_weaver_policy=bool(getattr(self, "use_weaver_policy_for_generation", False)),
+                        use_injector_policy=bool(getattr(self, "use_injector_policy_for_generation", False)),
                         **gen_kwargs,
                     )
                     # Compute prompt length and extract completion ids
@@ -552,7 +552,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         # Stage3 pipeline: reward = accuracy_reward + efficiency_reward.
         # efficiency_reward: prefer smaller token_num, only counted when correct.
         try:
-            budgets = getattr(self.model, "trigger_action_budgets", None) or [4, 8, 16]
+            budgets = getattr(self.model, "router_action_budgets", None) or [4, 8, 16]
             budgets = [int(x) for x in budgets]
             max_budget = float(max(budgets)) if budgets else 16.0
             aug_valid = augmentation_mask != invalid_augmentation_id

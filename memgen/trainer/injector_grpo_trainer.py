@@ -8,15 +8,15 @@ from trl import GRPOConfig
 
 from memgen.model.modeling_memgen import MemGenModel
 from memgen.trainer.utils import nanmax, nanmin
-from memgen.trainer.trigger_grpo_trainer import RewardFunc, TriggerGRPOTrainer
+from memgen.trainer.router_grpo_trainer import RewardFunc, RouterGRPOTrainer
 
 
-class WeaverGRPOTrainer(TriggerGRPOTrainer):
+class InjectorGRPOTrainer(RouterGRPOTrainer):
     """GRPO trainer for Stage2 injector/latent training.
 
     Rollouts use the Stage2 mixed memory policy rather than the learned router.
     The GRPO loss is applied to completion token log-probabilities, so gradients
-    flow through weaver LoRA/projections/latent banks while the backbone stays frozen.
+    flow through injector LoRA/projections/latent banks while the backbone stays frozen.
     """
 
     def __init__(
@@ -34,7 +34,7 @@ class WeaverGRPOTrainer(TriggerGRPOTrainer):
         image_root: Optional[str] = None,
     ):
         if args is not None and float(getattr(args, "beta", 0.0)) != 0.0:
-            raise ValueError("Stage2 Weaver GRPO currently supports beta=0.0 only.")
+            raise ValueError("Stage2 Injector GRPO currently supports beta=0.0 only.")
         super().__init__(
             model=model,
             processing_class=processing_class,
@@ -48,7 +48,7 @@ class WeaverGRPOTrainer(TriggerGRPOTrainer):
             peft_config=peft_config,
             image_root=image_root,
         )
-        self.use_weaver_policy_for_generation = True
+        self.use_injector_policy_for_generation = True
         self.efficiency_reward_weight = 0.0
 
     def _get_per_token_logps(
@@ -63,7 +63,7 @@ class WeaverGRPOTrainer(TriggerGRPOTrainer):
         base_model = getattr(model, "module", model)
         if not hasattr(base_model, "compute_completion_logps_with_actions"):
             raise AttributeError(
-                "WeaverGRPOTrainer expects a MemGenModel with "
+                "InjectorGRPOTrainer expects a MemGenModel with "
                 "`compute_completion_logps_with_actions`."
             )
         prompt_len = attention_mask.size(1) - augmentation_mask.size(1)
