@@ -16,6 +16,6 @@ __pycache__/
 /trainer_output
 /checkpoints
 /wandb
-/Paper
+/Paper/
 /Camera_ready
-/Draw
+/Draw/

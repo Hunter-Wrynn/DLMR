@@ -1,6 +1,0 @@
-{
-  "bottom_k": 20,
-  "floor_quantile": 0.25,
-  "decay_strength": 0.25,
-  "smooth_window": 15
-}

@@ -1,9 +1,0 @@
-The image shows a three-dimensional geometric figure, specifically a rectangular prism with a point \( C_1 \) marked on the top face. \( A_1B_1C_1A_1 \$. The task is to find the distance from point \( C_1 \\) to the plane \( AB_1C \\).
-
-To solve this, we need need
- addCriterion
-The image you provided seems to be a three-dimensional geometric figure, specifically a rectangular prism. However
- addCriterion
-The image you provided seems to be a three-dimensional geometric figure, specifically a rectangular prism.
- addCriterion
-The image you provided

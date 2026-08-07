@@ -1,3 +1,0 @@
-id: We-Math2.0-SFT-733
-row_index: 4184
-image_urls: ['WeMath/We-Math2.0-SFT-733.png']

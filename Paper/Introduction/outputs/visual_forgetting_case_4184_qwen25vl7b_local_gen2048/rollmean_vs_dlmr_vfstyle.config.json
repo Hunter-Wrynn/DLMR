@@ -1,9 +1,0 @@
-{
-  "bottom_k": 30,
-  "floor_quantile": 0.35,
-  "decay_strength": 0.0,
-  "uplift_strength": 0.55,
-  "uplift_power": 1.8,
-  "uplift_start_frac": 0.25,
-  "smooth_window": 15
-}

@@ -4,13 +4,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import torch
 from transformers import GenerationConfig
-
-import sys
 
 
 def load_wemath_prompt(
@@ -61,7 +60,7 @@ def load_wemath_prompt(
 
 @torch.no_grad()
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Run DLMR inference for one OpenMM example.")
     parser.add_argument(
         "--ckpt",
         required=True,
@@ -72,12 +71,15 @@ def main() -> None:
     parser.add_argument("--image-root", required=True)
     parser.add_argument("--row-index", type=int, default=4184)
     parser.add_argument("--out-dir", default="results/dlmr_infer")
-    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--device", default="auto")
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--do-sample", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
     args = parser.parse_args()
+    device = "cuda:0" if args.device == "auto" and torch.cuda.is_available() else args.device
+    if device == "auto":
+        device = "cpu"
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +126,7 @@ def main() -> None:
     }
 
     model = DLMRModel.from_config(model_cfg)
-    model.to(args.device)
+    model.to(device)
     model.eval()
 
     processor = model.processing_class
@@ -196,8 +198,7 @@ def main() -> None:
         writer.writerow(["step", "augmentation_decision"])
         writer.writerows(zip(steps, aug))
 
-    # Plot the augmentation decisions for quick visualization in the paper.
-    # -100: no router action sampled; otherwise action id (or 0/1 for binary router).
+    # -100 means no router action was sampled.
     import matplotlib.pyplot as plt
 
     plt.figure(figsize=(6.2, 1.9))

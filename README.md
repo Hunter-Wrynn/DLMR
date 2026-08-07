@@ -2,10 +2,6 @@
 
 Official implementation of **DLMR**, accepted as a **Spotlight at ICML 2026**.
 
-**Hao-Xuan Ma\***, **Jin-Fei Qi\***, **Yicheng Xiao**, **Han-Jia Ye**<br>
-Nanjing University · Institute of Automation, Chinese Academy of Sciences<br>
-\* Equal contribution
-
 [[Paper](DLMR_ICML2026.pdf)] [[Repository](https://github.com/Hunter-Wrynn/DLMR)]
 
 ## Overview
@@ -55,13 +51,7 @@ export MATHVISTA_PARQUET=/path/to/mathvista/testmini.parquet
 
 The parquet loader accepts multimodal chat records in a `messages` column. It also supports common question fields such as `question`, `problem`, `prompt`, or `query`, together with `solution` or `answer`. Images may be supplied as decoded bytes or as paths resolved under `OPENMM_IMAGE_ROOT`.
 
-## Quick Check
-
-Run a one-step Stage 1 smoke test before launching a full experiment:
-
-```bash
-MAX_STEPS=1 MAX_SAMPLES=4 bash scripts/smoke_stage1.sh
-```
+## Verification
 
 Run the lightweight configuration tests without loading a model:
 
@@ -73,10 +63,12 @@ Results are written under `results/<mode>/<dataset>/<model>/<run-id>/`.
 
 ## Training
 
+All training modes use one entry point:
+
 ### Stage 1: Latent Memory Construction
 
 ```bash
-bash scripts/openmm_stage1_coldstart.sh
+bash scripts/train.sh stage1
 ```
 
 The learned latents are saved to:
@@ -89,7 +81,7 @@ results/train/openmm/<model>/<run-id>/stage1/latents.safetensors
 
 ```bash
 STAGE1_LATENTS_PATH=/path/to/latents.safetensors \
-bash scripts/openmm_injector_sft.sh
+bash scripts/train.sh stage2
 ```
 
 The Stage 2 checkpoint is saved in the run's `injector/` directory.
@@ -98,7 +90,7 @@ The Stage 2 checkpoint is saved in the run's `injector/` directory.
 
 ```bash
 LOAD_INJECTOR_PATH=/path/to/stage2/run-or-injector-directory \
-bash scripts/openmm_router_train.sh
+bash scripts/train.sh stage3
 ```
 
 `LOAD_INJECTOR_PATH` may point either to the Stage 2 run directory or directly to its `injector/` checkpoint.
@@ -108,7 +100,7 @@ bash scripts/openmm_router_train.sh
 Run all three stages sequentially:
 
 ```bash
-bash scripts/run_full_pipeline.sh
+bash scripts/train.sh all
 ```
 
 For distributed training, set the visible devices and process count:
@@ -116,7 +108,7 @@ For distributed training, set the visible devices and process count:
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 USE_ACCELERATE=1 NUM_PROCESSES=8 \
-bash scripts/run_full_pipeline.sh
+bash scripts/train.sh all
 ```
 
 ## Evaluation
@@ -125,24 +117,23 @@ Evaluate a DLMR checkpoint on MathVista testmini:
 
 ```bash
 LOAD_MODEL_PATH=/path/to/dlmr/checkpoint \
-bash scripts/eval_mathvista_mini.sh
+bash scripts/evaluate.sh dlmr
+```
+
+Evaluate the frozen backbone without latent memory:
+
+```bash
+bash scripts/evaluate.sh baseline
 ```
 
 Inspect routing decisions for one OpenMM example:
 
 ```bash
-python scripts/run_dlmr_infer.py \
+python scripts/infer.py \
   --ckpt /path/to/dlmr/checkpoint \
   --parquet "${OPENMM_PARQUET}" \
   --image-root "${OPENMM_IMAGE_ROOT}" \
   --row-index 4184
-```
-
-Run the visual-attention diagnostic:
-
-```bash
-MODEL_DIR=/path/to/Qwen2.5-VL-7B-Instruct \
-bash scripts/run_visual_forgetting_qwen25vl7b_local.sh
 ```
 
 ## Configuration
@@ -164,8 +155,7 @@ dlmr/                     DLMR model, injector, router, trainers, and runner
 data/                     Multimodal dataset builders and reward functions
 interactions/             Single-turn generation utilities
 configs/latent_memory/    Training and evaluation configurations
-scripts/                  Smoke test, staged training, and evaluation entry points
-Draw/                     Visual-attention diagnostic utilities
+scripts/                  Unified training, evaluation, and inference entry points
 main.py                   Main training and evaluation entry point
 ```
 
