@@ -13,26 +13,26 @@ from transformers import (
 )
 from transformers.modeling_utils import PreTrainedModel
 
-from memgen.model.configuration_memgen import MemGenConfig
-from memgen.model.modeling_utils import (
-    MemGenOutputWithPast,
-    MemGenLoraSwitchMixin,
-    MemGenGenerationMixin,
+from dlmr.model.configuration_dlmr import DLMRConfig
+from dlmr.model.modeling_utils import (
+    DLMROutputWithPast,
+    DLMRLoRASwitchMixin,
+    DLMRGenerationMixin,
 )
-from memgen.model.router import MemGenRouter
-from memgen.model.injector import MemGenInjector
-from memgen.utils import (
+from dlmr.model.router import DLMRRouter
+from dlmr.model.injector import DLMRInjector
+from dlmr.utils import (
     fix_model_parameters,
     load_state_dict_from_safetensor,
 )
 
-class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin):
-    config_class = MemGenConfig
+class DLMRModel(PreTrainedModel, DLMRLoRASwitchMixin, DLMRGenerationMixin):
+    config_class = DLMRConfig
     supports_gradient_checkpointing = True
 
     def __init__(
         self, 
-        config: MemGenConfig, 
+        config: DLMRConfig,
         base_processing_class,
         base_model: PreTrainedModel, 
         injector_model: Optional[PreTrainedModel] = None,
@@ -54,7 +54,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         injector_model, router_model = self._insert_lora_adapters(
             injector_model, config.injector_lora_config, router_model, config.router_lora_config,
         )
-        self.injector = MemGenInjector(
+        self.injector = DLMRInjector(
             injector_model, config.visual_latents_len, config.reasoning_latents_len, 
         )
         action_budgets = list(getattr(config, "router_action_budgets", None) or [])
@@ -64,7 +64,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             action_budgets = [4, 8, 16]
         self.router_action_budgets = [int(x) for x in action_budgets]
         self.router_num_actions = 2 * len(self.router_action_budgets)
-        self.router = MemGenRouter(
+        self.router = DLMRRouter(
             router_model, config.router_active, num_actions=self.router_num_actions
         )
         self.reasoner = base_model
@@ -693,7 +693,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         **kwargs
-    ) -> MemGenOutputWithPast:  
+    ) -> DLMROutputWithPast:
         # Ensure labels are provided, required for training the reasoning processor
         assert labels is not None, "Reasoning Processor requires input labels for training"
         
@@ -742,7 +742,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             )
 
         # Return model outputs
-        outputs = MemGenOutputWithPast(loss=loss, logits=all_logits)
+        outputs = DLMROutputWithPast(loss=loss, logits=all_logits)
         outputs.supervised_labels = all_labels  # Positions in input_ids that are supervised
         return outputs
 
@@ -779,7 +779,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         if self.is_vlm and image_grid_thw is not None:
             image_grid_thw = image_grid_thw.to(self.device)
         if generation_config is None:
-            raise ValueError("MemGenModel.generate requires a GenerationConfig (got None).")
+            raise ValueError("DLMRModel.generate requires a GenerationConfig (got None).")
 
         max_new_tokens = generation_config.max_new_tokens
         do_sample = bool(getattr(generation_config, "do_sample", False))
@@ -1057,6 +1057,8 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
     def from_config(cls, config_dict: dict):
         # base LLM
         model_name = config_dict.get("model_name")
+        if not model_name:
+            raise ValueError("model.model_name must be a local model path or Hugging Face model ID.")
         attn_impl = config_dict.get("attn_implementation", "flash_attention_2")
         if attn_impl == "flash_attention_2" and importlib.util.find_spec("flash_attn") is None:
             logging.warning("flash_attn is not installed; falling back to attn_implementation='sdpa'.")
@@ -1067,7 +1069,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         max_visual_aug_num = config_dict.get("max_visual_aug_num", 1)
         max_reasoning_aug_num = config_dict.get("max_reasoning_aug_num", 5)
         random_reasoning_aug = config_dict.get("random_reasoning_aug", False)
-        reasoning_latents_source = config_dict.get("reasoning_latents_source", "inference")
+        reasoning_latents_source = config_dict.get("reasoning_latents_source", "reasoning")
         reasoning_latents_budgets = config_dict.get("reasoning_latents_budgets", [])
         reasoning_latents_visual_prob = config_dict.get("reasoning_latents_visual_prob", 0.5)
         sft_preserve_epsilon = config_dict.get("sft_preserve_epsilon", 0.0)
@@ -1079,19 +1081,21 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         visual_latents_len = injector_config.get("visual_latents_len", 8)
         reasoning_latents_len = injector_config.get("reasoning_latents_len", 8)
         injector_lora_config_dict = injector_config.get("lora_config", None)
-        injector_model_name = injector_config.get("model_name", None)
+        injector_model_name = injector_config.get("model_name") or model_name
 
         # Router configs
         router_config = config_dict.get("router", {})
         router_active = router_config.get("active", False)
         router_lora_config_dict = router_config.get("lora_config", None)
-        router_model_name = router_config.get("model_name", None)
+        router_model_name = router_config.get("model_name") or model_name
 
         from transformers import AutoConfig, AutoModelForVision2Seq, AutoProcessor
         base_config = AutoConfig.from_pretrained(model_name)
-        memgen_config = MemGenConfig.from_pretrained(
-            model_name, 
-
+        base_config_dict = base_config.to_dict()
+        base_config_dict.pop("model_type", None)
+        base_config_dict.pop("architectures", None)
+        dlmr_config = DLMRConfig(
+            **base_config_dict,
             max_visual_aug_num=max_visual_aug_num,
             max_reasoning_aug_num=max_reasoning_aug_num,
             # injector
@@ -1101,8 +1105,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
             # router
             router_active=router_active,
             router_lora_config=router_lora_config_dict,
-            random_reasoning_aug=random_reasoning_aug
-            ,
+            random_reasoning_aug=random_reasoning_aug,
             reasoning_latents_source=reasoning_latents_source,
             reasoning_latents_budgets=reasoning_latents_budgets,
             reasoning_latents_visual_prob=reasoning_latents_visual_prob,
@@ -1113,7 +1116,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         
         is_vlm = hasattr(base_config, "vision_config") or getattr(base_config, "model_type", None) in {"qwen2_5_vl"}
         if not is_vlm:
-            raise ValueError("The cleaned DLMR code expects a vision-language backbone.")
+            raise ValueError("DLMR requires a vision-language backbone.")
         base_model = AutoModelForVision2Seq.from_pretrained(
             model_name, torch_dtype=torch_dtype, attn_implementation=attn_impl
         )
@@ -1136,7 +1139,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         load_model_path = config_dict.get("load_model_path", None)
         if not load_model_path:
             model = cls(
-                config=memgen_config, 
+                config=dlmr_config,
                 base_model=base_model, 
                 base_processing_class=base_processing_class,
                 injector_model=injector_model,
@@ -1145,7 +1148,7 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         else:
             model = cls.from_pretrained(
                 load_model_path, 
-                config=memgen_config,
+                config=dlmr_config,
                 base_model=base_model,
                 base_processing_class=base_processing_class,
                 injector_model=injector_model,

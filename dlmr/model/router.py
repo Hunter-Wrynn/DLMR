@@ -1,11 +1,17 @@
-from peft import LoraConfig, PeftModel
+from peft import PeftModel
 import torch
 import torch.nn as nn
 from typing import Optional
 import logging
 
+from dlmr.model.adapter_utils import (
+    is_adapter_trainable,
+    restore_adapter_trainability,
+    set_adapter_trainable,
+)
 
-class MemGenRouter(nn.Module):
+
+class DLMRRouter(nn.Module):
     adapter_name = "router"
 
     def __init__(
@@ -18,11 +24,19 @@ class MemGenRouter(nn.Module):
 
         self.active = active
         self.model = model
+        set_adapter_trainable(self.model, self.adapter_name, False)
         dtype = model.base_model.get_input_embeddings().weight.dtype
         if num_actions <= 1:
             raise ValueError(f"num_actions must be >= 2, got {num_actions}")
         self.num_actions = int(num_actions)
         self.output_layer = nn.Linear(model.base_model.config.hidden_size, self.num_actions).to(dtype=dtype)
+
+    def _activate_adapter(self) -> None:
+        self.model.base_model.enable_adapter_layers()
+        self.model.base_model.set_adapter(
+            self.adapter_name,
+            inference_mode=not is_adapter_trainable(self.model, self.adapter_name),
+        )
 
     def forward(
         self,
@@ -35,7 +49,6 @@ class MemGenRouter(nn.Module):
     ) -> torch.FloatTensor:
 
         if self.active:
-            self.model.set_adapter(self.adapter_name)
             model_kwargs = dict(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -56,10 +69,14 @@ class MemGenRouter(nn.Module):
             if image_grid_thw is not None:
                 model_kwargs["image_grid_thw"] = image_grid_thw
             model_kwargs.update(kwargs)
-            outputs = self.model(**model_kwargs)
+            self._activate_adapter()
+            try:
+                outputs = self.model(**model_kwargs)
+            finally:
+                self.model.base_model.disable_adapter_layers()
+                restore_adapter_trainability(self.model)
             hidden_states = outputs.hidden_states[-1]
             logits = self.output_layer(hidden_states)
-            self.model.disable_adapter()
 
         else:
             batch_size, seq_len = input_ids.shape

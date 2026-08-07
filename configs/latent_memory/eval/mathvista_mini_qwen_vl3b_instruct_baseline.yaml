@@ -1,6 +1,6 @@
 model:
   # Baseline: use the pretrained VLM directly (no checkpoint) and disable latent memory insertion.
-  model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
   load_model_path: null
 
   # Disable all augmentation during generation.
@@ -9,7 +9,7 @@ model:
   random_reasoning_aug: False
 
   injector:
-    model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
     visual_latents_len: 0
     reasoning_latents_len: 0
 
@@ -22,7 +22,7 @@ model:
       task_type: "CAUSAL_LM"
 
   router:
-    model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
     active: False
 
     lora_config:
@@ -38,7 +38,7 @@ dataset:
   mode: sft
   sft:
     data_files:
-      - /root/storage/mahaoxuan.mhx/dataset/MathVista_raw/data/testmini-00000-of-00001-725687bf7a18d64b.parquet
+      - data/MathVista/testmini.parquet
     test_only: True
     max_samples: null
 

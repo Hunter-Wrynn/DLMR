@@ -15,14 +15,12 @@ Make sure you have installed the project dependencies (this repo uses `transform
 pip install -r requirements.txt
 ```
 
-Set HF cache:
+Optionally set a custom Hugging Face cache:
 
 ```bash
-export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
+export HF_HOME=/path/to/huggingface/cache
 export TRANSFORMERS_CACHE=$HF_HOME
 ```
-
-If your network is unstable, enable your proxy first (e.g. `proxy_on`).
 
 ### Run
 

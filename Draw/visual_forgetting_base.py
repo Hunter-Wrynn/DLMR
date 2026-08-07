@@ -83,7 +83,7 @@ def main() -> int:
     except ModuleNotFoundError as e:
         raise SystemExit(
             "Missing dependency: transformers. Install the project env first, e.g. `pip install -r requirements.txt` "
-            "or `conda env create -f memgen.yml`."
+            "or `conda env create -f dlmr.yml`."
         ) from e
 
     processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=True)

@@ -6,9 +6,9 @@ from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase, TrainerCallback
 from trl import GRPOConfig
 
-from memgen.model.modeling_memgen import MemGenModel
-from memgen.trainer.utils import nanmax, nanmin
-from memgen.trainer.router_grpo_trainer import RewardFunc, RouterGRPOTrainer
+from dlmr.model.modeling_dlmr import DLMRModel
+from dlmr.trainer.utils import nanmax, nanmin
+from dlmr.trainer.router_grpo_trainer import RewardFunc, RouterGRPOTrainer
 
 
 class InjectorGRPOTrainer(RouterGRPOTrainer):
@@ -21,7 +21,7 @@ class InjectorGRPOTrainer(RouterGRPOTrainer):
 
     def __init__(
         self,
-        model: MemGenModel,
+        model: DLMRModel,
         processing_class: PreTrainedTokenizerBase,
         train_dataset: Dataset,
         eval_dataset: Dataset,
@@ -63,7 +63,7 @@ class InjectorGRPOTrainer(RouterGRPOTrainer):
         base_model = getattr(model, "module", model)
         if not hasattr(base_model, "compute_completion_logps_with_actions"):
             raise AttributeError(
-                "InjectorGRPOTrainer expects a MemGenModel with "
+                "InjectorGRPOTrainer expects a DLMRModel with "
                 "`compute_completion_logps_with_actions`."
             )
         prompt_len = attention_mask.size(1) - augmentation_mask.size(1)

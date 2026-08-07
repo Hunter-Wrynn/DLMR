@@ -1,13 +1,19 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_DIR}"
 
-export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
+export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-REASONER_MODEL="${REASONER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
-INJECTOR_MODEL="${INJECTOR_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
-ROUTER_MODEL="${ROUTER_MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+MODEL="${MODEL:-Qwen/Qwen2.5-VL-3B-Instruct}"
+REASONER_MODEL="${REASONER_MODEL:-${MODEL}}"
+INJECTOR_MODEL="${INJECTOR_MODEL:-${MODEL}}"
+ROUTER_MODEL="${ROUTER_MODEL:-${MODEL}}"
+OPENMM_PARQUET="${OPENMM_PARQUET:-}"
+OPENMM_IMAGE_ROOT="${OPENMM_IMAGE_ROOT:-}"
 STAGE1_LATENTS_PATH="${STAGE1_LATENTS_PATH:-}"
 LOAD_INJECTOR_PATH="${LOAD_INJECTOR_PATH:-}"
 NUM_PROCESSES="${NUM_PROCESSES:-1}"
@@ -17,19 +23,26 @@ PER_DEVICE_EVAL_BS="${PER_DEVICE_EVAL_BS:-4}"
 MAX_STEPS="${MAX_STEPS:-0}"
 MAX_SAMPLES="${MAX_SAMPLES:-0}"
 
+if [[ -z "${OPENMM_PARQUET}" || -z "${OPENMM_IMAGE_ROOT}" ]]; then
+  echo "ERROR: Set OPENMM_PARQUET and OPENMM_IMAGE_ROOT before training." >&2
+  exit 1
+fi
+
 OPTIONS=(
-  model.model_name ${REASONER_MODEL}
-  model.injector.model_name ${INJECTOR_MODEL}
-  model.router.model_name ${ROUTER_MODEL}
+  model.model_name "${REASONER_MODEL}"
+  model.injector.model_name "${INJECTOR_MODEL}"
+  model.router.model_name "${ROUTER_MODEL}"
   model.router.active False
+  dataset.grpo.data_files "[${OPENMM_PARQUET}]"
+  dataset.grpo.image_root "${OPENMM_IMAGE_ROOT}"
   run.mode train
   run.train_injector True
   run.train_router False
   run.train_injector_method grpo
   dataset.mode grpo
-  run.injector.grpo.num_generations ${NUM_GENERATIONS}
-  run.injector.grpo.per_device_train_batch_size ${PER_DEVICE_TRAIN_BS}
-  run.injector.grpo.per_device_eval_batch_size ${PER_DEVICE_EVAL_BS}
+  run.injector.grpo.num_generations "${NUM_GENERATIONS}"
+  run.injector.grpo.per_device_train_batch_size "${PER_DEVICE_TRAIN_BS}"
+  run.injector.grpo.per_device_eval_batch_size "${PER_DEVICE_EVAL_BS}"
 )
 
 if [[ -n "${STAGE1_LATENTS_PATH}" ]]; then

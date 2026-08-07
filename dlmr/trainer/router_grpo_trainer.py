@@ -22,20 +22,20 @@ from accelerate.utils import gather_object
 from interactions.base_interaction import InteractionDataProto
 from interactions.tensor_utils import TensorHelper, TensorConfig
 
-from memgen.trainer.utils import (
+from dlmr.trainer.utils import (
     nanstd, 
     nanmax, 
     nanmin, 
     generate_position_ids
 )
-from memgen.model.modeling_memgen import MemGenModel
+from dlmr.model.modeling_dlmr import DLMRModel
 
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
 class RouterGRPOTrainer(GRPOTrainer):
     def __init__(
         self,
-        model: MemGenModel,
+        model: DLMRModel,
         processing_class: PreTrainedTokenizerBase,
         train_dataset: Dataset,
         eval_dataset: Dataset,
@@ -293,7 +293,7 @@ class RouterGRPOTrainer(GRPOTrainer):
         router_module = base_model.router if hasattr(base_model, "router") else base_model
         if not hasattr(router_module, "model") or not hasattr(router_module, "output_layer"):
             raise AttributeError(
-                "RouterGRPOTrainer expects a MemGenModel with `.router` or a MemGenRouter, "
+                "RouterGRPOTrainer expects a DLMRModel with `.router` or a DLMRRouter, "
                 f"got {type(base_model)}"
             )
         augmentation_logits = router_module(

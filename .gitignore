@@ -1,13 +1,21 @@
 __pycache__/
 *.pyc
+*.pyo
 .DS_Store
 .env
-# 如果模型文件太大，Git传不上去，也要忽略
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
 *.pth
 *.ckpt
+*.safetensors
 /dataset
 /results
 /trainer_output
-checkpoints/
+/checkpoints
+/wandb
 /Paper
 /Camera_ready
+/Draw

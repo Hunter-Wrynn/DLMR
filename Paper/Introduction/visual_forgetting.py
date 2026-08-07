@@ -527,14 +527,8 @@ def run_analysis(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--parquet",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet",
-    )
-    parser.add_argument(
-        "--image-root",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip",
-    )
+    parser.add_argument("--parquet", required=True)
+    parser.add_argument("--image-root", required=True)
     parser.add_argument("--out-dir", default="Paper/Introduction/outputs/visual_forgetting")
     parser.add_argument("--row-index", type=int, default=None, help="Row index in parquet. Default: auto-pick the longest completion.")
     parser.add_argument("--max-new-tokens", type=int, default=2048)

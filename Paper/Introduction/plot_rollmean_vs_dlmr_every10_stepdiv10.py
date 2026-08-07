@@ -5,9 +5,9 @@ from pathlib import Path
 
 
 def main() -> None:
-    csv_path = Path(
-        "/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/outputs/"
-        "visual_forgetting_case_4184_qwen25vl7b_local_gen2048/rollmean_vs_dlmr_higher.every10.stepdiv10.csv"
+    csv_path = Path(__file__).resolve().parent / (
+        "outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048/"
+        "rollmean_vs_dlmr_higher.every10.stepdiv10.csv"
     )
     out_png = csv_path.with_suffix(".vfstyle2.png")
 
@@ -53,4 +53,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

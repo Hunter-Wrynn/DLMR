@@ -11,7 +11,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PYTHON="${PYTHON:-/home/xiaoyicheng/miniconda3/envs/vilma/bin/python}"
+PYTHON="${PYTHON:-python}"
 FROM_RUN="${FROM_RUN:-$REPO_ROOT/Paper/Introduction/outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048}"
 OUT="${OUT:-$FROM_RUN/rollmean_vs_dlmr.png}"
 

@@ -3,6 +3,7 @@ import logging
 
 from omegaconf import OmegaConf
 
+
 class Config:
     def __init__(self, args):
         self.config = {}
@@ -44,19 +45,23 @@ class Config:
         
         return dict(dataset=dataset)
     
-    def _convert_to_dot_list(self, opts):
+    @staticmethod
+    def _convert_to_dot_list(opts):
         if opts is None:
-            opts = []
+            return []
 
-        if len(opts) == 0:
+        if not opts:
             return opts
 
-        has_equal = opts[0].find("=") != -1
-
-        if has_equal:
+        equal_syntax = ["=" in opt for opt in opts]
+        if all(equal_syntax):
             return opts
+        if any(equal_syntax):
+            raise ValueError("Do not mix KEY=VALUE entries with KEY VALUE pairs in --options.")
+        if len(opts) % 2 != 0:
+            raise ValueError("--options expects KEY VALUE pairs; one value is missing.")
 
-        return [(opt + "=" + value) for opt, value in zip(opts[0::2], opts[1::2])]
+        return [f"{opt}={value}" for opt, value in zip(opts[0::2], opts[1::2])]
     
     def get_config(self):
         return self.config
@@ -88,4 +93,4 @@ class Config:
         return json.dumps(container, indent=4, sort_keys=True)  
 
     def to_dict(self):
-        return OmegaConf.to_container(self.config)
+        return OmegaConf.to_container(self.config, resolve=True)

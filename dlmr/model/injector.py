@@ -1,9 +1,15 @@
-from peft import LoraConfig, PeftModel
+from peft import PeftModel
 import torch
 import torch.nn as nn
 
+from dlmr.model.adapter_utils import (
+    is_adapter_trainable,
+    restore_adapter_trainability,
+    set_adapter_trainable,
+)
 
-class MemGenInjector(nn.Module):
+
+class DLMRInjector(nn.Module):
 
     adapter_name = "injector"
 
@@ -16,6 +22,7 @@ class MemGenInjector(nn.Module):
         super().__init__()
 
         self.model = model
+        set_adapter_trainable(self.model, self.adapter_name, False)
         embed_weight = model.base_model.get_input_embeddings().weight
         latent_dtype = embed_weight.dtype
         latent_device = embed_weight.device
@@ -55,6 +62,13 @@ class MemGenInjector(nn.Module):
         assert self.visual_query_latents.device == self.reasoning_query_latents.device
         return self.visual_query_latents.device
 
+    def _activate_adapter(self) -> None:
+        self.model.base_model.enable_adapter_layers()
+        self.model.base_model.set_adapter(
+            self.adapter_name,
+            inference_mode=not is_adapter_trainable(self.model, self.adapter_name),
+        )
+
     def _augment(
         self,
         latents: torch.Tensor,
@@ -63,8 +77,6 @@ class MemGenInjector(nn.Module):
         position_ids: torch.Tensor,
         max_latents_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
-        self.model.set_adapter(self.adapter_name)
 
         batch_size = attention_mask.shape[0]
         if max_latents_len is not None:
@@ -97,16 +109,19 @@ class MemGenInjector(nn.Module):
         else:
             assert inputs_embeds.shape[:2] == attention_mask.shape == position_ids.shape
 
-        outputs = self.model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            output_hidden_states=True,
-        )
+        self._activate_adapter()
+        try:
+            outputs = self.model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                output_hidden_states=True,
+            )
+        finally:
+            self.model.base_model.disable_adapter_layers()
+            restore_adapter_trainability(self.model)
         hidden_states = outputs.hidden_states[-1]
         latents_hidden_states = hidden_states[:, -latents_num:, :]
-
-        self.model.disable_adapter()
 
         return latents_hidden_states, latents_mask, latents_position_ids
 

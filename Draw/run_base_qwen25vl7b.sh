@@ -1,11 +1,11 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_DIR}"
 
-export HF_HOME=/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface
-export TRANSFORMERS_CACHE=$HF_HOME
-
-# Optional: if the network times out, enable proxy in your shell before running:
-# proxy_on
+export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
+export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-${HF_HOME}}"
 
 MODEL="${MODEL:-Qwen/Qwen2.5-VL-7B-Instruct}"
 IMAGE="${IMAGE:-}"
@@ -23,4 +23,3 @@ python Draw/visual_forgetting_base.py \
   --question "${QUESTION}" \
   --attn-impl eager \
   --outdir "${OUTDIR}"
-

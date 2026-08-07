@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-HF_HOME="${HF_HOME:-/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface}"
+HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
 export HF_HOME
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME}" # deprecated but kept for compatibility
 
@@ -20,7 +20,7 @@ if [[ "${OFFLINE}" == "1" ]]; then
   export TRANSFORMERS_OFFLINE=1
 fi
 
-PYTHON="${PYTHON:-/home/xiaoyicheng/miniconda3/envs/vilma/bin/python}"
+PYTHON="${PYTHON:-python}"
 FROM_RUN="${FROM_RUN:-$REPO_ROOT/Paper/Introduction/outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048}"
 OUT_DIR="${OUT_DIR:-$FROM_RUN/multi_layers}"
 KS="${KS:-1,4,8,16}"
@@ -50,4 +50,3 @@ exec "$PYTHON" "$REPO_ROOT/Paper/Introduction/visual_forgetting_multi_layers.py"
   --dtype "$DTYPE" \
   --use-cache \
   ${EXTRA_ARGS:-}
-

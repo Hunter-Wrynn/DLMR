@@ -64,7 +64,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Plot baseline full curve and DLMR first N points from 10.dense.pchip.csv.")
     parser.add_argument(
         "--csv",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/10.dense.pchip.csv",
+        default=str(Path(__file__).resolve().parents[1] / "Introduction" / "10.dense.pchip.csv"),
         help="Input CSV path (must have 'step', 'baseline_rollmean', 'dlmr_heuristic').",
     )
     parser.add_argument(

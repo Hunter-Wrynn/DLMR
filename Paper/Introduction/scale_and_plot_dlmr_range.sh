@@ -15,14 +15,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-PYTHON="${PYTHON:-/home/xiaoyicheng/miniconda3/envs/vilma/bin/python}"
-CSV="${CSV:-/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/1.csv}"
+PYTHON="${PYTHON:-python}"
+CSV="${CSV:-${SCRIPT_DIR}/1.csv}"
 COLUMN="${COLUMN:-dlmr_heuristic}"
 FACTOR="${FACTOR:-1.00000000000000000001}"
 CLIP_01="${CLIP_01:-1}"
 
-OUT_CSV="${OUT_CSV:-/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/1.csv}"
-OUT_PNG="${OUT_PNG:-/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048/rollmean_vs_dlmr_tailup.png}"
+OUT_CSV="${OUT_CSV:-${SCRIPT_DIR}/1.csv}"
+OUT_PNG="${OUT_PNG:-${SCRIPT_DIR}/outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048/rollmean_vs_dlmr_tailup.png}"
 
 START_STEP="${START_STEP:-}"
 END_STEP="${END_STEP:-}"
@@ -67,4 +67,3 @@ fi
 
 echo "scaled_csv: $SCALED_CSV"
 echo "plot_png:   $OUT_PNG"
-

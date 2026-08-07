@@ -1,7 +1,7 @@
-import os
-import random
-from pathlib import Path
 from io import BytesIO
+import os
+from pathlib import Path
+import random
 
 from accelerate import Accelerator
 from datasets import Dataset
@@ -23,21 +23,21 @@ from interactions.base_interaction import (
 )
 from interactions.singleturn_interaction import SingleTurnInteractionManager
 
-from memgen.model.modeling_memgen import MemGenModel
-from memgen.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLInjectorSFTCollator
-from memgen.trainer.latent_cold_start import LatentColdStartTrainer
-from memgen.utils import (
+from dlmr.model import DLMRModel
+from dlmr.trainer.multimodal_sft import MultimodalSFTTrainer, QwenVLInjectorSFTCollator
+from dlmr.trainer.latent_cold_start import LatentColdStartTrainer
+from dlmr.utils import (
     StaticEvalRecorder,
     create_tensorboard,
     remove_trainer_checkpoints,
     log_trainable_params,
 )
 
-class MemGenRunner:
+class DLMRRunner:
 
     def __init__(
         self,
-        model: MemGenModel,
+        model: DLMRModel,
         data_builder: BaseBuilder,
         config: dict,
         working_dir: str,
@@ -49,7 +49,11 @@ class MemGenRunner:
         self._parse_configs(config.get("run"))  
         
         # parse model
-        self.processing_class = getattr(model, "processing_class", model.tokenizer)
+        self.processing_class = getattr(model, "processing_class", None)
+        if self.processing_class is None:
+            self.processing_class = getattr(model, "tokenizer", None)
+        if self.processing_class is None:
+            raise ValueError("DLMRModel must expose a processor or tokenizer.")
         self.tokenizer = self.processing_class.tokenizer if hasattr(self.processing_class, "tokenizer") else self.processing_class
         self.model = model
 
@@ -194,7 +198,7 @@ class MemGenRunner:
                 data_collator=collator,
             )
         elif self.train_injector_method == "grpo":
-            from memgen.trainer.injector_grpo_trainer import InjectorGRPOTrainer
+            from dlmr.trainer.injector_grpo_trainer import InjectorGRPOTrainer
 
             injector_trainer = InjectorGRPOTrainer(
                 model=self.model,
@@ -231,7 +235,7 @@ class MemGenRunner:
     def _create_router_trainer(self):
         
         if self.train_router_method == "grpo":
-            from memgen.trainer.router_grpo_trainer import RouterGRPOTrainer
+            from dlmr.trainer.router_grpo_trainer import RouterGRPOTrainer
 
             image_root = None
             if getattr(self.model, "is_vlm", False):
@@ -291,7 +295,8 @@ class MemGenRunner:
     
     # ===== evaluate =====
     def evaluate(self):
-        self.model = self.model.to(torch.bfloat16)
+        evaluation_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        self.model = self.model.to(evaluation_dtype)
         self.model.fix_component("injector")
         self.model.fix_component("router")
 
@@ -360,8 +365,10 @@ class MemGenRunner:
                         for msg in raw_messages:
                             role = msg.get("role")
                             content = msg.get("content") or []
-                            if not isinstance(content, list):
-                                content = list(content)
+                            if isinstance(content, str):
+                                content = [{"type": "text", "text": content}]
+                            elif not isinstance(content, list):
+                                content = []
                             new_content = []
                             for part in content:
                                 part_type = part.get("type")

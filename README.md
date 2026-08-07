@@ -1,86 +1,181 @@
 # DLMR: Dual-Latent Memory Routing for Vision-Language Reasoning
 
-This repository contains the code for **Dual-Latent Memory Routing (DLMR)**, a parameter-efficient memory augmentation method for long-horizon vision-language reasoning.
+Official implementation of **DLMR**, accepted as a **Spotlight at ICML 2026**.
 
-DLMR keeps the backbone MLLM frozen and adds three lightweight components:
+**Hao-Xuan Ma\***, **Jin-Fei Qi\***, **Yicheng Xiao**, **Han-Jia Ye**<br>
+Nanjing University · Institute of Automation, Chinese Academy of Sciences<br>
+\* Equal contribution
 
-- **Dual latent memories**: visual latents for reusable image evidence and reasoning latents for intermediate constraints.
-- **Memory injector**: a LoRA-augmented branch that contextualizes selected latents into memory tokens.
-- **Memory router**: a discrete policy that chooses the memory type and token budget during generation.
+[[Paper](DLMR_ICML2026.pdf)] [[Repository](https://github.com/Hunter-Wrynn/DLMR)]
 
-The cleaned codebase is scoped to the ICML paper experiments: OpenMM/WeMath-style multimodal training, MathVista-style evaluation, visual forgetting analysis, and DLMR stage training.
+## Overview
 
-## Setup
+Long vision-language reasoning can lose access to early visual evidence and intermediate constraints as the generated context grows. DLMR equips a frozen multimodal language model with two compact latent memories and a learned router:
+
+- **Visual memory** preserves reusable evidence from the input image.
+- **Reasoning memory** preserves intermediate conclusions and constraints.
+- **Memory injector** converts selected latent vectors into context-aware memory tokens.
+- **Memory router** chooses the memory type and token budget at each eligible generation step.
+
+The training recipe has three stages:
+
+1. Construct the visual and reasoning latent memories.
+2. Train the memory injector while keeping the backbone frozen.
+3. Train the router with GRPO to select memory type and budget.
+
+## Installation
+
+DLMR is tested with Python 3.11 and CUDA-enabled PyTorch.
 
 ```bash
-conda create -n dlmr python=3.11
+conda create -n dlmr python=3.11 -y
 conda activate dlmr
 pip install -r requirements.txt
 ```
 
-Alternatively:
+The provided environment file gives the same pinned dependencies:
 
 ```bash
 conda env create -f dlmr.yml
 conda activate dlmr
 ```
 
-## Training
+Flash Attention is optional. When it is unavailable, the model automatically falls back to PyTorch SDPA.
 
-The default local paths used by the configs are:
+## Data
 
-- Models: `/root/storage/mahaoxuan.mhx/model`
-- Datasets: `/root/storage/mahaoxuan.mhx/dataset`
-- HuggingFace cache: `/root/storage/mahaoxuan.mhx/cache/huggingface`
-
-Run a minimal Stage 1 smoke test:
+Training expects an OpenMM-style parquet file and its image root. Evaluation expects a MathVista testmini parquet file. Set the paths once before running the scripts:
 
 ```bash
-bash scripts/smoke_stage1.sh
+export MODEL=Qwen/Qwen2.5-VL-3B-Instruct
+export OPENMM_PARQUET=/path/to/WeMath.parquet
+export OPENMM_IMAGE_ROOT=/path/to/openmm/images
+export MATHVISTA_PARQUET=/path/to/mathvista/testmini.parquet
 ```
 
-Stage 1 pre-warms the visual and reasoning latent banks:
+The parquet loader accepts multimodal chat records in a `messages` column. It also supports common question fields such as `question`, `problem`, `prompt`, or `query`, together with `solution` or `answer`. Images may be supplied as decoded bytes or as paths resolved under `OPENMM_IMAGE_ROOT`.
+
+## Quick Check
+
+Run a one-step Stage 1 smoke test before launching a full experiment:
+
+```bash
+MAX_STEPS=1 MAX_SAMPLES=4 bash scripts/smoke_stage1.sh
+```
+
+Run the lightweight configuration tests without loading a model:
+
+```bash
+python -m unittest discover -s tests
+```
+
+Results are written under `results/<mode>/<dataset>/<model>/<run-id>/`.
+
+## Training
+
+### Stage 1: Latent Memory Construction
 
 ```bash
 bash scripts/openmm_stage1_coldstart.sh
 ```
 
-Stage 2 trains the memory injector with multimodal SFT:
+The learned latents are saved to:
 
-```bash
-STAGE1_LATENTS_PATH=/path/to/stage1/latents.safetensors \
-bash scripts/openmm_weaver_sft.sh
+```text
+results/train/openmm/<model>/<run-id>/stage1/latents.safetensors
 ```
 
-Stage 3 trains the router with GRPO:
+### Stage 2: Memory Injector
 
 ```bash
-LOAD_WEAVER_PATH=/path/to/stage2/run_or_weaver_checkpoint \
-bash scripts/openmm_trigger_train.sh
+STAGE1_LATENTS_PATH=/path/to/latents.safetensors \
+bash scripts/openmm_injector_sft.sh
+```
+
+The Stage 2 checkpoint is saved in the run's `injector/` directory.
+
+### Stage 3: Memory Router
+
+```bash
+LOAD_INJECTOR_PATH=/path/to/stage2/run-or-injector-directory \
+bash scripts/openmm_router_train.sh
+```
+
+`LOAD_INJECTOR_PATH` may point either to the Stage 2 run directory or directly to its `injector/` checkpoint.
+
+### Full Pipeline
+
+Run all three stages sequentially:
+
+```bash
+bash scripts/run_full_pipeline.sh
+```
+
+For distributed training, set the visible devices and process count:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+USE_ACCELERATE=1 NUM_PROCESSES=8 \
+bash scripts/run_full_pipeline.sh
 ```
 
 ## Evaluation
 
-Evaluate on the MathVista mini configuration:
+Evaluate a DLMR checkpoint on MathVista testmini:
 
 ```bash
 LOAD_MODEL_PATH=/path/to/dlmr/checkpoint \
 bash scripts/eval_mathvista_mini.sh
 ```
 
-Run the Qwen2.5-VL visual forgetting diagnostic used for the paper figures:
+Inspect routing decisions for one OpenMM example:
 
 ```bash
+python scripts/run_dlmr_infer.py \
+  --ckpt /path/to/dlmr/checkpoint \
+  --parquet "${OPENMM_PARQUET}" \
+  --image-root "${OPENMM_IMAGE_ROOT}" \
+  --row-index 4184
+```
+
+Run the visual-attention diagnostic:
+
+```bash
+MODEL_DIR=/path/to/Qwen2.5-VL-7B-Instruct \
 bash scripts/run_visual_forgetting_qwen25vl7b_local.sh
 ```
 
-## Repository Layout
+## Configuration
 
-- `main.py`: training and evaluation entry point.
-- `memgen/model/`: DLMR model wrapper, latent injector, and router modules.
-- `memgen/trainer/`: Stage 1 latent cold-start, multimodal SFT, and router GRPO trainers.
-- `data/openmm/`, `data/mathvista/`: multimodal dataset builders for the paper experiments.
-- `configs/latent_memory/`: OpenMM training and MathVista evaluation configs.
-- `Paper/`, `Draw/`: paper source, diagnostics, and plotting artifacts.
+Experiment defaults live in `configs/latent_memory/`. Any value can be overridden from the command line with either `KEY VALUE` pairs or `KEY=VALUE` entries:
 
-The old text-only datasets, retrieval/search utilities, dynamic multi-turn interaction code, and tool-use training paths have been removed to keep this repository focused on the DLMR paper workflow.
+```bash
+python main.py \
+  --cfg-path configs/latent_memory/openmm_stage1.yaml \
+  --options run.stage1.train_args.max_steps 10 dataset.sft.num_workers 4
+```
+
+Do not mix the two override syntaxes in one command.
+
+## Repository Structure
+
+```text
+dlmr/                     DLMR model, injector, router, trainers, and runner
+data/                     Multimodal dataset builders and reward functions
+interactions/             Single-turn generation utilities
+configs/latent_memory/    Training and evaluation configurations
+scripts/                  Smoke test, staged training, and evaluation entry points
+Draw/                     Visual-attention diagnostic utilities
+main.py                   Main training and evaluation entry point
+```
+
+## Citation
+
+```bibtex
+@inproceedings{ma2026dlmr,
+  title     = {Dual-Latent Memory Routing for Vision-Language Reasoning},
+  author    = {Ma, Hao-Xuan and Qi, Jin-Fei and Xiao, Yicheng and Ye, Han-Jia},
+  booktitle = {International Conference on Machine Learning},
+  year      = {2026}
+}
+```

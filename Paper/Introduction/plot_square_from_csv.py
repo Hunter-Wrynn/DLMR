@@ -10,7 +10,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--csv",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048/rollmean_vs_dlmr_higher.csv",
+        default=str(
+            Path(__file__).resolve().parent
+            / "outputs/visual_forgetting_case_4184_qwen25vl7b_local_gen2048/rollmean_vs_dlmr_higher.csv"
+        ),
         help="CSV file path with a 'step' column.",
     )
     parser.add_argument("--out", default=None, help="Output image path (.png). Default: <csv>.vfstyle_squares.png")

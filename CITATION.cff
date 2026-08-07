@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use DLMR in your research, please cite the ICML 2026 paper."
+title: "DLMR: Dual-Latent Memory Routing for Vision-Language Reasoning"
+type: software
+authors:
+  - family-names: Ma
+    given-names: Hao-Xuan
+  - family-names: Qi
+    given-names: Jin-Fei
+  - family-names: Xiao
+    given-names: Yicheng
+  - family-names: Ye
+    given-names: Han-Jia
+repository-code: "https://github.com/Hunter-Wrynn/DLMR"
+preferred-citation:
+  type: conference-paper
+  title: "Dual-Latent Memory Routing for Vision-Language Reasoning"
+  authors:
+    - family-names: Ma
+      given-names: Hao-Xuan
+    - family-names: Qi
+      given-names: Jin-Fei
+    - family-names: Xiao
+      given-names: Yicheng
+    - family-names: Ye
+      given-names: Han-Jia
+  conference:
+    name: "International Conference on Machine Learning"
+  year: 2026

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Chain Stage1 (cold-start) -> Stage2 (injector SFT) -> Stage3 (router GRPO).
 # Each stage's working_dir is extracted from its own stdout and fed to the next.
 set -euo pipefail
@@ -7,12 +7,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_DIR}"
 
-export PATH=/root/storage/miniconda3/envs/dlmr/bin:${PATH}
-export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-MODEL="${MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
-NUM_PROCESSES="${NUM_PROCESSES:-8}"
+MODEL="${MODEL:-Qwen/Qwen2.5-VL-3B-Instruct}"
+OPENMM_PARQUET="${OPENMM_PARQUET:-}"
+OPENMM_IMAGE_ROOT="${OPENMM_IMAGE_ROOT:-}"
+NUM_PROCESSES="${NUM_PROCESSES:-1}"
+
+if [[ -z "${OPENMM_PARQUET}" || -z "${OPENMM_IMAGE_ROOT}" ]]; then
+  echo "ERROR: Set OPENMM_PARQUET and OPENMM_IMAGE_ROOT before training." >&2
+  exit 1
+fi
 
 LOG_ROOT="${PROJECT_DIR}/results/pipeline_logs"
 mkdir -p "${LOG_ROOT}"

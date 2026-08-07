@@ -1,12 +1,22 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_DIR}"
 
-export HF_HOME="${HF_HOME:-/root/storage/mahaoxuan.mhx/cache/huggingface}"
+export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
-MODEL="${MODEL:-/root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct}"
+MODEL="${MODEL:-Qwen/Qwen2.5-VL-3B-Instruct}"
+OPENMM_PARQUET="${OPENMM_PARQUET:-}"
+OPENMM_IMAGE_ROOT="${OPENMM_IMAGE_ROOT:-}"
 NUM_PROCESSES="${NUM_PROCESSES:-1}"
+
+if [[ -z "${OPENMM_PARQUET}" || -z "${OPENMM_IMAGE_ROOT}" ]]; then
+  echo "ERROR: Set OPENMM_PARQUET and OPENMM_IMAGE_ROOT before training." >&2
+  exit 1
+fi
 
 LAUNCH_CMD=(python main.py)
 if [[ "${USE_ACCELERATE:-0}" == "1" || "${NUM_PROCESSES}" != "1" ]]; then
@@ -16,9 +26,11 @@ fi
 "${LAUNCH_CMD[@]}" \
   --cfg-path configs/latent_memory/openmm_stage1.yaml \
   --options \
-  model.model_name ${MODEL} \
-  model.injector.model_name ${MODEL} \
-  model.router.model_name ${MODEL} \
+  model.model_name "${MODEL}" \
+  model.injector.model_name "${MODEL}" \
+  model.router.model_name "${MODEL}" \
+  dataset.sft.data_files "[${OPENMM_PARQUET}]" \
+  dataset.sft.image_root "${OPENMM_IMAGE_ROOT}" \
   run.mode train \
   run.train_stage1 True \
   run.train_injector False \

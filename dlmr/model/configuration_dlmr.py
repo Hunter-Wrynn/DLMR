@@ -2,8 +2,8 @@ from transformers import PretrainedConfig
 from typing import Optional, Sequence
 
 
-class MemGenConfig(PretrainedConfig):
-    model_type = "memgen"
+class DLMRConfig(PretrainedConfig):
+    model_type = "dlmr"
 
     def __init__(
         self,

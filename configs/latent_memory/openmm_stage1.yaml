@@ -1,5 +1,5 @@
 model:
-  model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
   load_model_path: null
   load_latents_path: null
 
@@ -8,7 +8,7 @@ model:
   random_reasoning_aug: True
 
   injector:
-    model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
     visual_latents_len: 8
     reasoning_latents_len: 16
 
@@ -21,7 +21,7 @@ model:
       task_type: "CAUSAL_LM"
 
   router:
-    model_name: /root/storage/mahaoxuan.mhx/model/Qwen2.5-VL-3B-Instruct
+    model_name: Qwen/Qwen2.5-VL-3B-Instruct
     active: False
 
     lora_config:
@@ -37,8 +37,8 @@ dataset:
   mode: sft
   sft:
     data_files:
-      - /root/storage/mahaoxuan.mhx/dataset/Openmm/parquet/WeMath.parquet
-    image_root: /root/storage/mahaoxuan.mhx/dataset/Openmm/image_zip
+      - data/OpenMM/WeMath.parquet
+    image_root: data/OpenMM/images
     train_ratio: 0.9
     valid_ratio: 0.05
     test_ratio: 0.05

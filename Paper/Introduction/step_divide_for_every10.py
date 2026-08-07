@@ -10,7 +10,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Divide the 'step' column by N and plot curves.")
     parser.add_argument(
         "--csv",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/Paper/Introduction/1.csv",
+        default=str(Path(__file__).resolve().parent / "1.csv"),
         help="Input CSV path (default: Paper/Introduction/1.csv).",
     )
     parser.add_argument("--div", type=float, default=10.0, help="Divide factor for the 'step' column (default: 10).")

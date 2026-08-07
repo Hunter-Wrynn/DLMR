@@ -18,9 +18,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from common.config import Config
 from data import get_data_builder
-from memgen.model import MemGenModel
-from memgen.runner import MemGenRunner
-from memgen.utils import load_state_dict_from_safetensor
+from dlmr.model import DLMRModel
+from dlmr.runner import DLMRRunner
+from dlmr.utils import load_state_dict_from_safetensor
 
 
 def set_seed(seed: int) -> None:
@@ -56,10 +56,10 @@ def main() -> None:
     stage1_args["disable_tqdm"] = True
 
     data_builder = get_data_builder(config["dataset"])
-    model = MemGenModel.from_config(config["model"])
+    model = DLMRModel.from_config(config["model"])
 
     with tempfile.TemporaryDirectory(prefix="stage1_effect_") as tmp_dir:
-        runner = MemGenRunner(model=model, data_builder=data_builder, config=config, working_dir=tmp_dir)
+        runner = DLMRRunner(model=model, data_builder=data_builder, config=config, working_dir=tmp_dir)
         if args.max_eval_samples > 0:
             n = min(args.max_eval_samples, len(runner.injector_valid_dataset))
             runner.injector_valid_dataset = runner.injector_valid_dataset.select(range(n))

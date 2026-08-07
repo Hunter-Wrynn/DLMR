@@ -1,3 +1,4 @@
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Optional, Literal
 import random
@@ -10,18 +11,19 @@ from transformers.generation.utils import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from memgen.model.router import MemGenRouter
-from memgen.model.injector import MemGenInjector
-from memgen.utils import (
+from dlmr.model.adapter_utils import restore_adapter_trainability, set_adapter_trainable
+from dlmr.model.router import DLMRRouter
+from dlmr.model.injector import DLMRInjector
+from dlmr.utils import (
     fix_model_parameters,
     open_model_parameters
 )
 
 @dataclass
-class MemGenOutputWithPast(CausalLMOutputWithPast):
+class DLMROutputWithPast(CausalLMOutputWithPast):
     supervised_labels: Optional[torch.LongTensor] = None
 
-class MemGenLoraSwitchMixin:
+class DLMRLoRASwitchMixin:
 
     def _insert_lora_adapters(
         self,
@@ -29,32 +31,49 @@ class MemGenLoraSwitchMixin:
         injector_lora_config: dict,
         router_model: PreTrainedModel,
         router_lora_config: dict
-    ) -> tuple[PeftModel, PeftModel, PeftModel]:
+    ) -> tuple[PeftModel, PeftModel]:
 
         same_model = injector_model is router_model
-        injector_lora_config = LoraConfig(**injector_lora_config)
-        router_lora_config = LoraConfig(**router_lora_config)
+        injector_lora_config = LoraConfig(**(injector_lora_config or {}))
+        router_lora_config = LoraConfig(**(router_lora_config or {}))
 
         if same_model:
             peft_model = PeftModel(
-                injector_model, injector_lora_config, adapter_name=MemGenInjector.adapter_name
+                injector_model, injector_lora_config, adapter_name=DLMRInjector.adapter_name
             )
-            peft_model.add_adapter(peft_config=router_lora_config, adapter_name=MemGenRouter.adapter_name)
+            peft_model.add_adapter(peft_config=router_lora_config, adapter_name=DLMRRouter.adapter_name)
+            peft_model.base_model.disable_adapter_layers()
             return peft_model, peft_model
 
-        else:
-            injector_model_with_lora = PeftModel(
-                injector_model, injector_lora_config, adapter_name=MemGenInjector.adapter_name
-            )
-            router_model_with_lora = PeftModel(
-                router_model, router_lora_config, adapter_name=MemGenRouter.adapter_name
-            )
-            return injector_model_with_lora, router_model_with_lora
+        injector_model_with_lora = PeftModel(
+            injector_model, injector_lora_config, adapter_name=DLMRInjector.adapter_name
+        )
+        router_model_with_lora = PeftModel(
+            router_model, router_lora_config, adapter_name=DLMRRouter.adapter_name
+        )
+        injector_model_with_lora.base_model.disable_adapter_layers()
+        router_model_with_lora.base_model.disable_adapter_layers()
+        return injector_model_with_lora, router_model_with_lora
+
+    @contextmanager
+    def disable_adapter(self):
+        """Temporarily disable every PEFT adapter used by DLMR."""
+        models = {id(self.injector.model): self.injector.model, id(self.router.model): self.router.model}
+        try:
+            with ExitStack() as stack:
+                for model in models.values():
+                    stack.enter_context(model.disable_adapter())
+                yield
+        finally:
+            for model in models.values():
+                model.base_model.disable_adapter_layers()
+                restore_adapter_trainability(model)
 
     def fix_component(self, name: Literal["injector", "router"]):
 
         component = getattr(self, name)
         fix_model_parameters(component)
+        set_adapter_trainable(component.model, name, False)
         if name == "injector":
             fix_model_parameters(self.injector_to_reasoner)
             fix_model_parameters(self.reasoner_to_injector)
@@ -69,9 +88,7 @@ class MemGenLoraSwitchMixin:
 
         fix_model_parameters(component.model.base_model)
 
-        for p in component.model.named_parameters():
-            if f"lora_A.{name}" in p[0] or f"lora_B.{name}" in p[0]:
-                p[1].requires_grad = True
+        set_adapter_trainable(component.model, name, True)
 
         # When using gradient checkpointing, torch checkpoint requires at least one input with requires_grad=True,
         # otherwise gradients for parameters inside the checkpointed blocks can become None (and the loss can end up
@@ -81,7 +98,7 @@ class MemGenLoraSwitchMixin:
             enable_input_grads()
 
 
-class MemGenGenerationMixin(GenerationMixin):
+class DLMRGenerationMixin(GenerationMixin):
 
     def _get_next_token(
         self, 

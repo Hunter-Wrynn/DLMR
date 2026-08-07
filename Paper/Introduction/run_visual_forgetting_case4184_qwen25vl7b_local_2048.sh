@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-HF_HOME="${HF_HOME:-/data/xyc/mhx/rtbench/eval/ACL2026/.cache/huggingface}"
+HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
 export HF_HOME
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME}" # deprecated but kept for compatibility
 
@@ -24,9 +24,14 @@ if [[ "${OFFLINE}" == "1" ]]; then
   export TRANSFORMERS_OFFLINE=1
 fi
 
-PYTHON="${PYTHON:-/home/xiaoyicheng/miniconda3/envs/vilma/bin/python}"
-PARQUET="${PARQUET:-/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet}"
-IMAGE_ROOT="${IMAGE_ROOT:-/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip}"
+PYTHON="${PYTHON:-python}"
+PARQUET="${OPENMM_PARQUET:-${PARQUET:-}}"
+IMAGE_ROOT="${OPENMM_IMAGE_ROOT:-${IMAGE_ROOT:-}}"
+
+if [[ -z "${PARQUET}" || -z "${IMAGE_ROOT}" ]]; then
+  echo "ERROR: Set OPENMM_PARQUET and OPENMM_IMAGE_ROOT." >&2
+  exit 2
+fi
 
 ROW_INDEX="${ROW_INDEX:-4184}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-2048}"
@@ -71,4 +76,3 @@ exec "$PYTHON" "$REPO_ROOT/Paper/Introduction/visual_forgetting.py" \
   --device-map "$DEVICE_MAP" \
   --dtype "$DTYPE" \
   ${EXTRA_ARGS:-}
-

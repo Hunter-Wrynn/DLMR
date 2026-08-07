@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,8 +21,11 @@ def load_wemath_prompt(
     import pyarrow.parquet as pq
     from PIL import Image
 
-    df = pq.read_table(parquet_path, columns=["id", "messages"]).to_pandas()
-    row = df.iloc[int(row_index)]
+    table = pq.read_table(parquet_path, columns=["id", "messages"])
+    row_index = int(row_index)
+    if row_index < 0 or row_index >= table.num_rows:
+        raise IndexError(f"row_index={row_index} is outside a table with {table.num_rows} rows")
+    row = table.slice(row_index, 1).to_pylist()[0]
     case_id = str(row["id"])
     raw_msgs = row["messages"]
 
@@ -60,20 +64,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--ckpt",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/MemGen/results/train/openmm/Qwen2.5-VL-3B-Instruct/pn=1_pl=8_in=5_il=16_20260121-044729/router",
-        help="Path to a saved MemGen checkpoint directory (e.g., .../router).",
+        required=True,
+        help="Path to a saved DLMR checkpoint directory.",
     )
-    parser.add_argument(
-        "--parquet",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/parquet/WeMath.parquet",
-    )
-    parser.add_argument(
-        "--image-root",
-        default="/data/xyc/mhx/rtbench/eval/ACL2026/ViLMA/data/Openmm/image_zip",
-    )
+    parser.add_argument("--model", default="Qwen/Qwen2.5-VL-3B-Instruct")
+    parser.add_argument("--parquet", required=True)
+    parser.add_argument("--image-root", required=True)
     parser.add_argument("--row-index", type=int, default=4184)
-    parser.add_argument("--out-dir", default="Paper/Introduction/outputs/memgen_infer")
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--out-dir", default="results/dlmr_infer")
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--do-sample", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -83,12 +82,12 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Ensure repo root is on sys.path (when invoked as `python Paper/Introduction/run_memgen_infer.py`).
-    repo_root = Path(__file__).resolve().parents[2]
+    # Ensure repo root is on sys.path when this file is invoked directly.
+    repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    from memgen.model.modeling_memgen import MemGenModel
+    from dlmr.model import DLMRModel
 
     ckpt_dir = Path(args.ckpt)
     cfg_path = ckpt_dir / "config.json"
@@ -98,24 +97,25 @@ def main() -> None:
 
     # Build model config (prefer values saved with the checkpoint).
     model_cfg = {
-        "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "model_name": args.model,
         "load_model_path": str(ckpt_dir),
         "load_latents_path": None,
         "attn_implementation": "eager",
-        "max_prompt_aug_num": int(saved_cfg.get("max_prompt_aug_num", 1)),
-        "max_inference_aug_num": int(saved_cfg.get("max_inference_aug_num", 5)),
-        "random_inference_aug": bool(saved_cfg.get("random_inference_aug", False)),
-        "inference_latents_source": saved_cfg.get("inference_latents_source", "inference"),
-        "inference_latents_budgets": saved_cfg.get("inference_latents_budgets", []),
-        "inference_latents_visual_prob": float(saved_cfg.get("inference_latents_visual_prob", 0.5)),
+        "max_visual_aug_num": int(saved_cfg.get("max_visual_aug_num", 1)),
+        "max_reasoning_aug_num": int(saved_cfg.get("max_reasoning_aug_num", 5)),
+        "random_reasoning_aug": bool(saved_cfg.get("random_reasoning_aug", False)),
+        "reasoning_latents_source": saved_cfg.get("reasoning_latents_source", "reasoning"),
+        "reasoning_latents_budgets": saved_cfg.get("reasoning_latents_budgets", []),
+        "reasoning_latents_visual_prob": float(saved_cfg.get("reasoning_latents_visual_prob", 0.5)),
+        "router_action_budgets": saved_cfg.get("router_action_budgets", [4, 8, 16]),
         "injector": {
-            "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
-            "prompt_latents_len": int(saved_cfg.get("prompt_latents_len", 8)),
-            "inference_latents_len": int(saved_cfg.get("inference_latents_len", 16)),
+            "model_name": args.model,
+            "visual_latents_len": int(saved_cfg.get("visual_latents_len", 8)),
+            "reasoning_latents_len": int(saved_cfg.get("reasoning_latents_len", 16)),
             "lora_config": saved_cfg.get("injector_lora_config") or {},
         },
         "router": {
-            "model_name": "Qwen/Qwen2.5-VL-3B-Instruct",
+            "model_name": args.model,
             "active": bool(saved_cfg.get("router_active", True)),
             "lora_config": saved_cfg.get("router_lora_config") or {},
         },
@@ -123,8 +123,8 @@ def main() -> None:
         "sft_preserve_margin": float(saved_cfg.get("sft_preserve_margin", 0.2)),
     }
 
-    model = MemGenModel.from_config(model_cfg)
-    model.to(model.device)
+    model = DLMRModel.from_config(model_cfg)
+    model.to(args.device)
     model.eval()
 
     processor = model.processing_class
@@ -156,7 +156,7 @@ def main() -> None:
     # Decode only the completion part.
     prompt_len = inputs["input_ids"].size(1)
     completion_ids = sequences[0, prompt_len:].tolist()
-    memgen_completion_text = tokenizer.decode(completion_ids, skip_special_tokens=False)
+    dlmr_completion_text = tokenizer.decode(completion_ids, skip_special_tokens=False)
 
     # Also run the frozen backbone alone for reference (same prompt/images).
     reasoner_out = model.reasoner.generate(
@@ -177,33 +177,34 @@ def main() -> None:
         "do_sample": bool(args.do_sample),
         "temperature": float(args.temperature),
         "top_p": float(args.top_p),
-        "max_prompt_aug_num": model_cfg["max_prompt_aug_num"],
-        "max_inference_aug_num": model_cfg["max_inference_aug_num"],
-        "prompt_latents_len": model_cfg["injector"]["prompt_latents_len"],
-        "inference_latents_len": model_cfg["injector"]["inference_latents_len"],
+        "max_visual_aug_num": model_cfg["max_visual_aug_num"],
+        "max_reasoning_aug_num": model_cfg["max_reasoning_aug_num"],
+        "visual_latents_len": model_cfg["injector"]["visual_latents_len"],
+        "reasoning_latents_len": model_cfg["injector"]["reasoning_latents_len"],
     }
 
-    (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
-    (out_dir / "prompt.txt").write_text(prompt_text)
-    (out_dir / "memgen_completion.txt").write_text(memgen_completion_text)
-    (out_dir / "baseline_completion.txt").write_text(baseline_completion_text)
+    (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "prompt.txt").write_text(prompt_text, encoding="utf-8")
+    (out_dir / "dlmr_completion.txt").write_text(dlmr_completion_text, encoding="utf-8")
+    (out_dir / "baseline_completion.txt").write_text(baseline_completion_text, encoding="utf-8")
 
     # Save augmentation decisions as CSV for plotting.
-    import pandas as pd
-
     aug = augmentation_mask[0].detach().cpu().tolist()
-    df = pd.DataFrame({"step": list(range(len(aug))), "augmentation_decision": aug})
-    df.to_csv(out_dir / "augmentation_mask.csv", index=False)
+    steps = list(range(len(aug)))
+    with (out_dir / "augmentation_mask.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["step", "augmentation_decision"])
+        writer.writerows(zip(steps, aug))
 
     # Plot the augmentation decisions for quick visualization in the paper.
     # -100: no router action sampled; otherwise action id (or 0/1 for binary router).
     import matplotlib.pyplot as plt
 
     plt.figure(figsize=(6.2, 1.9))
-    plt.plot(df["step"], df["augmentation_decision"], linewidth=1.2)
+    plt.plot(steps, aug, linewidth=1.2)
     plt.xlabel("Generation step (token index)")
     plt.ylabel("Aug action id")
-    plt.title("MemGen augmentation decisions")
+    plt.title("DLMR routing decisions")
     plt.tight_layout()
     plt.savefig(out_dir / "augmentation_mask.png", dpi=200)
     plt.savefig(out_dir / "augmentation_mask.pdf")

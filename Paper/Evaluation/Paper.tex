@@ -258,7 +258,7 @@ We train only the memory-related components---the latent banks and lightweight i
 Our objective is to improve task performance under a controllable inference-time overhead induced by memory injection.
 
 \subsection{Memory Generation}
-\label{sec:memgen}
+\label{sec:memory_injection}
 
 \noindent \textbf{Latent banks.}
 We maintain two learnable latent banks $\mathbf{Z}^{(v)}\in\mathbb{R}^{M_v\times d}$ and $\mathbf{Z}^{(r)}\in\mathbb{R}^{M_r\times d}$, which are shared across all inputs and represent compact \emph{visual} and \emph{reasoning} memory, respectively.
@@ -301,7 +301,7 @@ Concretely, we extract a context feature from the frozen backbone (e.g., the las
 The sampled action $a_t=(s_t,k_t)$ determines which latent bank to use and the injection budget for that step.
 
 \noindent \textbf{Routed injection during decoding.}
-When routing triggers at step $t$, we generate memory tokens $\mathbf{M}_t=g_{\phi}(\mathbf{c}_t,\mathbf{Z}^{(s_t)},k_t)$ (Sec.~\ref{sec:memgen}), append $\mathbf{M}_t$ to the current context, and then predict the next token with the frozen backbone.
+When routing triggers at step $t$, we generate memory tokens $\mathbf{M}_t=g_{\phi}(\mathbf{c}_t,\mathbf{Z}^{(s_t)},k_t)$ (Sec.~\ref{sec:memory_injection}), append $\mathbf{M}_t$ to the current context, and then predict the next token with the frozen backbone.
 The prompt-end visual injection (Sec.~\ref{sec:prelim}) is applied independently and is not controlled by the router.
 
 
