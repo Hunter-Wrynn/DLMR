@@ -1,0 +1,408 @@
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from typing import Optional, Literal
+import random
+
+from peft import PeftModel, LoraConfig
+import torch
+import torch.nn.functional as F
+from transformers import PreTrainedTokenizerBase
+from transformers.generation.utils import GenerationMixin
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_utils import PreTrainedModel
+
+from dlmr.model.adapter_utils import restore_adapter_trainability, set_adapter_trainable
+from dlmr.model.router import DLMRRouter
+from dlmr.model.injector import DLMRInjector
+from dlmr.utils import (
+    fix_model_parameters,
+    open_model_parameters
+)
+
+@dataclass
+class DLMROutputWithPast(CausalLMOutputWithPast):
+    supervised_labels: Optional[torch.LongTensor] = None
+
+class DLMRLoRASwitchMixin:
+
+    def _insert_lora_adapters(
+        self,
+        injector_model: PreTrainedModel,
+        injector_lora_config: dict,
+        router_model: PreTrainedModel,
+        router_lora_config: dict
+    ) -> tuple[PeftModel, PeftModel]:
+
+        same_model = injector_model is router_model
+        injector_lora_config = LoraConfig(**(injector_lora_config or {}))
+        router_lora_config = LoraConfig(**(router_lora_config or {}))
+
+        if same_model:
+            peft_model = PeftModel(
+                injector_model, injector_lora_config, adapter_name=DLMRInjector.adapter_name
+            )
+            peft_model.add_adapter(peft_config=router_lora_config, adapter_name=DLMRRouter.adapter_name)
+            peft_model.base_model.disable_adapter_layers()
+            return peft_model, peft_model
+
+        injector_model_with_lora = PeftModel(
+            injector_model, injector_lora_config, adapter_name=DLMRInjector.adapter_name
+        )
+        router_model_with_lora = PeftModel(
+            router_model, router_lora_config, adapter_name=DLMRRouter.adapter_name
+        )
+        injector_model_with_lora.base_model.disable_adapter_layers()
+        router_model_with_lora.base_model.disable_adapter_layers()
+        return injector_model_with_lora, router_model_with_lora
+
+    @contextmanager
+    def disable_adapter(self):
+        """Temporarily disable every PEFT adapter used by DLMR."""
+        models = {id(self.injector.model): self.injector.model, id(self.router.model): self.router.model}
+        try:
+            with ExitStack() as stack:
+                for model in models.values():
+                    stack.enter_context(model.disable_adapter())
+                yield
+        finally:
+            for model in models.values():
+                model.base_model.disable_adapter_layers()
+                restore_adapter_trainability(model)
+
+    def fix_component(self, name: Literal["injector", "router"]):
+
+        component = getattr(self, name)
+        fix_model_parameters(component)
+        set_adapter_trainable(component.model, name, False)
+        if name == "injector":
+            fix_model_parameters(self.injector_to_reasoner)
+            fix_model_parameters(self.reasoner_to_injector)
+
+    def open_component(self, name: Literal["injector", "router"]):
+
+        component = getattr(self, name)
+        open_model_parameters(component)
+        if name == "injector":
+            open_model_parameters(self.injector_to_reasoner)
+            open_model_parameters(self.reasoner_to_injector)
+
+        fix_model_parameters(component.model.base_model)
+
+        set_adapter_trainable(component.model, name, True)
+
+        # When using gradient checkpointing, torch checkpoint requires at least one input with requires_grad=True,
+        # otherwise gradients for parameters inside the checkpointed blocks can become None (and the loss can end up
+        # detached). TRL handles this for top-level PeftModel, but this project wraps PeftModel inside components.
+        enable_input_grads = getattr(component.model, "enable_input_require_grads", None)
+        if callable(enable_input_grads):
+            enable_input_grads()
+
+
+class DLMRGenerationMixin(GenerationMixin):
+
+    def _get_next_token(
+        self, 
+        next_token_logits: torch.Tensor, 
+        do_sample: bool, 
+        temperature: Optional[float] = 0.0
+    ) -> torch.Tensor:
+        if len(next_token_logits.shape) != 2:
+            raise ValueError("Input logits must be a 2D tensor [batch_size, vocab_size]")
+        
+        if do_sample and temperature != 0:  # Apply temperature scaling and sample from the resulting probability distribution    
+            probs = F.softmax(next_token_logits / temperature, dim=-1)
+            return torch.multinomial(probs, num_samples=1)
+        else:  # Greedy decoding: pick the token with the highest probability
+            return torch.argmax(next_token_logits, dim=-1, keepdim=True)
+
+    def _generate_position_ids(self, attention_mask: torch.Tensor) -> torch.Tensor:
+        position_ids = (attention_mask.cumsum(-1) - 1).clamp(min=0)
+        position_ids.masked_fill_(attention_mask == 0, 0)
+        return position_ids
+
+    def _check_ends_with_delimiter(
+        self, input_ids: torch.Tensor, tokenizer, delimiters: list[str]
+    ) -> torch.Tensor:
+        batch_size = input_ids.size(0)
+
+        # Initialize result tensor: False by default
+        augmentation_decisions = torch.zeros(batch_size, 1, dtype=torch.bool, device=input_ids.device)
+
+        # Decode token IDs to text sequences
+        decoded_inputs = tokenizer.batch_decode(input_ids)
+
+        for i in range(batch_size):
+            ends_with_augment_str = False
+            # Check if the sequence ends with any of the given delimiters
+            for aug_str in delimiters:
+                if decoded_inputs[i].endswith(aug_str):
+                    ends_with_augment_str = True
+                    break
+            
+            augmentation_decisions[i] = ends_with_augment_str
+        
+        return augmentation_decisions
+    
+    def _select_augment_points_after_delimiter(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        delimiters: list[str],
+        tokenizer: PreTrainedTokenizerBase,
+        max_num: int = 10,
+    ) -> list[int]:
+
+        assert input_ids.shape == labels.shape
+        B, seq_len = input_ids.size(0), input_ids.size(1)
+
+        visual_augment_idx = []
+        reasoning_augment_idx = []
+
+        for i in range(1, seq_len):  # Skip the first token and last token for augmentation
+            # Detect the boundary between prompt and label for prompt augmentation
+            if (labels[:, i] != -100).all() and (labels[:, i - 1] == -100).all():
+                visual_augment_idx.append(i)
+
+            # Detect valid label regions for inference augmentation
+            elif (labels[:, i] != -100).all() and (labels[:, i - 1] != -100).all():
+                batch_tokens_before_i = input_ids[:, :i]
+                # Assume check_ends_with_delimiter is defined
+                if any(self._check_ends_with_delimiter(batch_tokens_before_i, tokenizer, delimiters)):
+                    reasoning_augment_idx.append(i)
+        
+        # Ensure exactly one prompt augmentation point exists for single-turn processing
+        if len(visual_augment_idx) != 1:
+            raise ValueError("Single-turn forward must have exactly one prompt augment index")
+
+        final_points = visual_augment_idx[:1]
+
+        # Limit the number of inference augmentation points to max_num
+        if len(reasoning_augment_idx) > max_num:
+            if self.config.random_reasoning_aug:
+                reasoning_augment_idx = random.sample(reasoning_augment_idx, max_num)
+                reasoning_augment_idx.sort()
+            else:
+                reasoning_augment_idx = reasoning_augment_idx[:max_num]
+
+        final_points.extend(reasoning_augment_idx)
+        
+        if len(final_points) == 0:
+            raise RuntimeError("No valid augmentation points found")
+        
+        final_points.sort()
+        return final_points
+
+    @torch.no_grad()
+    def _should_augment(
+        self, 
+        input_ids: torch.LongTensor, 
+        sentence_augment_count: torch.LongTensor, 
+        do_sample: bool,
+        temperature: float,
+        is_prompt: bool = False,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+    ) -> torch.LongTensor:
+            
+        tokenizer = self.tokenizer
+        delimiters = self.delimiters
+        router = self.router
+        max_augment_num = self.config.max_reasoning_aug_num
+
+        batch_size = input_ids.size(0)
+        
+        if is_prompt:  
+            # Prompt-end injection is fixed Visual and does not participate in routing.
+            return torch.full((batch_size,), -100, dtype=torch.long, device=input_ids.device)
+
+        else:  
+            attention_mask = (input_ids != tokenizer.pad_token_id).long()
+            if hasattr(self, "_build_position_ids"):
+                position_ids = self._build_position_ids(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    image_grid_thw=image_grid_thw,
+                )
+            else:
+                position_ids = self._generate_position_ids(attention_mask)
+            aug_vector = torch.full((batch_size,), -100, dtype=torch.long, device=input_ids.device)
+            ends_with_delimiters = self._check_ends_with_delimiter(input_ids, tokenizer, delimiters).squeeze(1)
+            aug_vector[ends_with_delimiters] = 0
+            over_limit = (sentence_augment_count >= max_augment_num)
+            aug_vector[over_limit] = -100
+            router_indices = (aug_vector != -100).nonzero(as_tuple=True)[0]
+
+        if router_indices.numel() > 0:
+            if (
+                pixel_values is not None
+                and isinstance(pixel_values, torch.Tensor)
+                and pixel_values.numel() > 0
+                and pixel_values.dim() == 2
+            ):
+                router_logits = router(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+                last_token_logits = router_logits[router_indices, -1]  # [eligible, 2]
+            else:
+                pv = None
+                ig = None
+                if pixel_values is not None and isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0:
+                    pv = pixel_values[router_indices]
+                if image_grid_thw is not None and isinstance(image_grid_thw, torch.Tensor) and image_grid_thw.numel() > 0:
+                    ig = image_grid_thw[router_indices]
+                router_logits = router(
+                    input_ids=input_ids[router_indices],
+                    attention_mask=attention_mask[router_indices],
+                    position_ids=position_ids[:, router_indices, :] if position_ids.dim() == 3 else position_ids[router_indices],
+                    pixel_values=pv,
+                    image_grid_thw=ig,
+                )
+                last_token_logits = router_logits[:, -1]  # [eligible, 2]
+
+            next_tokens = self._get_next_token(
+                last_token_logits,
+                do_sample=do_sample,
+                temperature=temperature
+            ).view(-1)
+
+            aug_vector[router_indices] = next_tokens
+
+        return aug_vector
+
+
+    @torch.no_grad()
+    def _append_one_step(
+        self,
+        reasoner_outputs, 
+        current_inputs_embeds: torch.Tensor,
+        current_attention_mask: torch.Tensor,
+        current_position_ids: torch.Tensor,
+        current_input_ids: torch.Tensor,
+        do_sample: bool,
+        temperature: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B = current_inputs_embeds.size(0)
+        
+        # Append next token
+        next_token_logits = reasoner_outputs.logits[:, -1]
+        next_token_ids = self._get_next_token(next_token_logits, do_sample=do_sample, temperature=temperature)
+        current_input_ids = torch.cat([current_input_ids, next_token_ids], dim=1)
+        
+        # Append next token embeds
+        next_token_embeds = self.reasoner.get_input_embeddings()(next_token_ids)
+        current_inputs_embeds = torch.cat([current_inputs_embeds, next_token_embeds], dim=1)
+        
+        # Append attention mask
+        attn_mask = torch.ones((B, 1), dtype=current_attention_mask.dtype, device=current_attention_mask.device)
+        current_attention_mask = torch.cat([current_attention_mask, attn_mask], dim=1)
+        
+        # Append position ids
+        if current_position_ids.dim() == 3:
+            next_position_id = current_position_ids[..., -1:] + 1
+            current_position_ids = torch.cat([current_position_ids, next_position_id], dim=2)
+        else:
+            next_position_id = current_position_ids[:, -1:] + 1
+            current_position_ids = torch.cat([current_position_ids, next_position_id], dim=1)
+
+        return current_inputs_embeds, current_attention_mask, current_position_ids, current_input_ids
+    
+
+    @torch.no_grad()
+    def _left_pad(
+        self,
+        input_embeds: torch.FloatTensor,
+        attention_mask: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        pad_num: int
+    ) -> tuple[torch.FloatTensor, torch.LongTensor, torch.LongTensor]:
+        
+        if input_embeds is not None:
+            B, L, D = input_embeds.shape
+            pad_embeds = torch.zeros((B, pad_num, D), dtype=input_embeds.dtype, device=input_embeds.device)
+            input_embeds = torch.cat([pad_embeds, input_embeds], dim=1)  # [B, pad_num + L, D]
+        
+        if attention_mask is not None:
+            B = attention_mask.size(0)
+            pad_mask = torch.zeros((B, pad_num), dtype=attention_mask.dtype, device=attention_mask.device)
+            attention_mask = torch.cat([pad_mask, attention_mask], dim=1)  # [B, pad_num + L]
+        
+        if position_ids is not None:
+            B = position_ids.size(0)
+            pad_pos = torch.zeros((B, pad_num), dtype=position_ids.dtype, device=position_ids.device)
+            position_ids = torch.cat([pad_pos, position_ids], dim=1)  # [B, pad_num + L]
+
+        return input_embeds, attention_mask, position_ids
+    
+    @torch.no_grad()
+    def _left_clip_pad_tokens(
+        self, inputs_embeds: torch.FloatTensor, attention_mask: torch.LongTensor, position_ids: torch.LongTensor
+    ) -> tuple[torch.FloatTensor, torch.LongTensor, torch.LongTensor]:
+
+        B, L, D = inputs_embeds.shape
+
+        # Find the index of the first non-padding token in each sequence
+        first_nonpad_idx = []
+        for b in range(B):
+            nonzero = (attention_mask[b] != 0).nonzero(as_tuple=True)[0]
+            if len(nonzero) == 0:
+                # Entire row is padding; can potentially trim the whole sequence
+                first_nonpad_idx.append(L)
+            else:
+                first_nonpad_idx.append(nonzero[0].item())
+        
+        # Determine the minimum number of left-padding tokens across the batch
+        min_pad = min(first_nonpad_idx)
+
+        # If no padding on the left, return original tensors
+        if min_pad == 0:
+            return inputs_embeds, attention_mask, position_ids
+
+        # Trim the left-padding from all sequences in the batch
+        inputs_embeds = inputs_embeds[:, min_pad:, :]
+        attention_mask = attention_mask[:, min_pad:]
+        position_ids = position_ids[:, min_pad:]
+
+        return inputs_embeds, attention_mask, position_ids
+    
+    @torch.no_grad()
+    def _check_generate(self, input_ids: torch.LongTensor, augmentation_pos: torch.LongTensor):
+        """检查 augmentation_pos[b][i] == 1 的位置, input_ids[b][:i] (不包括第 i 位) 对应的字符串是否以 delimiters 结尾
+        """
+        delimiters = self.delimiters
+        tokenizer = self.tokenizer
+
+        B, L = input_ids.shape
+        assert augmentation_pos.shape == input_ids.shape
+
+        for b in range(B):
+            for i in range(1, L):
+                is_augment_point = augmentation_pos[b, i].item()
+                
+                if is_augment_point == -100:
+                    continue
+
+                if is_augment_point >= 0:
+                    prefix_input_ids = input_ids[b, :i].unsqueeze(0)
+                    
+                    ends_with_delimiter = self._check_ends_with_delimiter(
+                        prefix_input_ids, tokenizer, delimiters
+                    ).item() 
+
+                    if not ends_with_delimiter:
+                        decoded_prefix = tokenizer.decode(prefix_input_ids.squeeze(0), skip_special_tokens=False)
+                        
+                        raise ValueError(
+                            f"Augmentation position error at batch {b}, index {i}. "
+                            f"augmentation_pos is {is_augment_point}, but the prefix does NOT end with a delimiter.\n"
+                            f"Prefix: '...{decoded_prefix[-50:]}'\n"
+                            f"Delimiters: {delimiters}"
+                        )
+                else:
+                    raise ValueError(
+                        f"Invalid value in augmentation_pos at batch {b}, index {i}: {is_augment_point}. "
+                        "Expected >=0 or -100."
+                    )
